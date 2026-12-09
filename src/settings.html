@@ -101,7 +101,7 @@ pre { font: 13px/1.5 var(--font-mono); color: var(--paper); background: var(--ca
 .row .help { font-size: 13px; color: var(--mute); }
 .controls { display: flex; gap: 8px; align-items: center; }
 
-button.btn, kbd.cap, select, input[type="text"] {
+button.btn, kbd.cap, select, input[type="text"], input[type="email"], input[type="password"] {
   font: 500 14px/1 var(--font-ui);
   color: var(--paper);
   background: var(--cap);
@@ -118,6 +118,7 @@ kbd.cap.is-recording { background: var(--paper); color: var(--ink); }
 kbd.cap.is-off { color: var(--faint); }
 .clash { color: var(--warn); font-size: 13px; }
 input[type="text"] { width: 320px; font-weight: 400; }
+input[type="email"], input[type="password"] { width: 220px; font-weight: 400; }
 select { padding-right: 28px; }
 
 button:focus-visible, kbd:focus-visible, select:focus-visible, input:focus-visible {
@@ -280,6 +281,30 @@ const sections = {
     out.push(el("h2", { textContent: `Saved (${state.bookmarks.length})` }));
     if (!state.bookmarks.length) out.push(el("p", { className: "empty", textContent: "No bookmarks yet." }));
     for (const b of state.bookmarks) out.push(row(b.title || b.url, b.url, button("Delete", { do: "deleteBookmark", url: b.url })));
+    return out;
+  }],
+  accounts: ["Passwords", () => {
+    const email = el("input", { type: "email", placeholder: "you@example.com", autocomplete: "off" });
+    const password = el("input", { type: "password", placeholder: "Password", autocomplete: "new-password" });
+    const save = el("button", { type: "button", className: "btn", textContent: "Save account" });
+    const submit = () => send({ do: "addAccount", email: email.value, password: password.value });
+    save.addEventListener("click", submit);
+    password.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    const out = [
+      el("h1", { textContent: "Accounts and passwords" }),
+      el("p", { textContent: "Save the email addresses and passwords you sign up with. On a sign-in or sign-up page, press ⌘⇧L, pick one, and Gen Z fills the form and submits it." }),
+      el("p", { textContent: "Passwords are kept in your Mac's Keychain, never in a file, and only filled on secure (https) pages." }),
+      el("h2", { textContent: "Add an account" }),
+      el("div", { className: "controls" }, email, password, save),
+      el("p", { className: "status", textContent: state.message || "" }),
+      el("h2", { textContent: `Saved (${state.accounts.length})` }),
+    ];
+    if (!state.accounts.length) out.push(el("p", { className: "empty", textContent: "No accounts yet." }));
+    for (const a of state.accounts) out.push(row(a, "Password saved in the Keychain", sure("Remove", { do: "deleteAccount", email: a })));
+    out.push(el("h2", { textContent: `Website passwords (${state.passwords.length})` }),
+      el("p", { textContent: "When you sign in to a site, Gen Z offers to save the password in your Mac's Keychain. You can also see them in the Keychain Access app." }));
+    if (!state.passwords.length) out.push(el("p", { className: "empty", textContent: "No saved website passwords yet." }));
+    for (const p of state.passwords) out.push(row(p.site, p.user || "No username", sure("Remove", { do: "deletePassword", site: p.site, user: p.user })));
     return out;
   }],
   privacy: ["Privacy", () => [

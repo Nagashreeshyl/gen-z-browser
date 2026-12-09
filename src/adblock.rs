@@ -9,10 +9,23 @@
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_foundation::{NSError, NSString};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController};
+use objc2::MainThreadOnly;
+use objc2_web_kit::{
+    WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime,
+};
 use std::cell::RefCell;
 
 const LIST: &str = include_str!("blocklist.txt");
+const YOUTUBE_JS: &str = include_str!("youtube.js");
+
+/// YouTube's own ad boxes (sponsored cards in the feed and beside the video, the
+/// banner over the player), hidden on youtube.com.
+const YOUTUBE_HIDE: &str = "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, \
+ytd-promoted-sparkles-web-renderer, ytd-display-ad-renderer, ytd-companion-slot-renderer, \
+ytd-action-companion-ad-renderer, ytd-banner-promo-renderer, ytd-statement-banner-renderer, \
+ytd-player-legacy-desktop-watch-ads-renderer, ytd-engagement-panel-section-list-renderer[target-id=engagement-panel-ads], \
+#player-ads, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-player-overlay-layout, .ytp-suggested-action";
 
 thread_local! {
     /// The compiled rules, once WebKit has them ready.
@@ -36,7 +49,20 @@ pub fn rules_json(list: &str) -> String {
                 "action": { "type": "block" }
             })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let mut rules = rules;
+    // YouTube's ad requests come from youtube.com itself, so these aren't third-party.
+    // (WebKit's patterns have no "a|b", so one rule per path.)
+    for path in ["pagead/", "ptracking", "api/stats/ads"] {
+        rules.push(serde_json::json!({
+            "trigger": { "url-filter": format!("^https?://[^/]*youtube\\.com/{path}") },
+            "action": { "type": "block" }
+        }));
+    }
+    rules.push(serde_json::json!({
+        "trigger": { "url-filter": ".*", "if-domain": ["*youtube.com"] },
+        "action": { "type": "css-display-none", "selector": YOUTUBE_HIDE }
+    }));
     serde_json::Value::Array(rules).to_string()
 }
 
@@ -44,25 +70,55 @@ pub fn rules_json(list: &str) -> String {
 fn identifier() -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    LIST.hash(&mut h);
+    rules_json(LIST).hash(&mut h);
     format!("genz-ads-{:x}", h.finish())
 }
 
 /// Adds the rules to a web view setup if they're ready and blocking is on.
 pub fn apply(controller: &WKUserContentController) {
     if crate::config::load().adblock {
-        // unsafe: adds a valid compiled rule list.
-        RULES.with_borrow(|r| r.iter().for_each(|rules| unsafe { controller.addContentRuleList(rules) }));
+        add(controller);
+    }
+}
+
+/// The rules (once compiled) and the YouTube ad skipper.
+fn add(controller: &WKUserContentController) {
+    // unsafe: adds a valid compiled rule list.
+    RULES.with_borrow(|r| r.iter().for_each(|rules| unsafe { controller.addContentRuleList(rules) }));
+    add_script(controller);
+}
+
+fn add_script(controller: &WKUserContentController) {
+    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    // WKUserScript: JavaScript WebKit runs in every page this setup loads. The script
+    // checks the address itself, so it only acts on YouTube. It runs in a separate
+    // "content world", so the page's own scripts can't see or change it.
+    // unsafe: plain constructors with valid arguments.
+    unsafe {
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(YOUTUBE_JS),
+            WKUserScriptInjectionTime::AtDocumentEnd,
+            true,
+            &WKContentWorld::defaultClientWorld(mtm),
+        );
+        controller.addUserScript(&script);
     }
 }
 
 /// Turns blocking on or off for a web view setup (pages reload to see the change).
 pub fn set(controller: &WKUserContentController, on: bool) {
     // unsafe: plain call; ours is the only rule list we add.
-    unsafe { controller.removeAllContentRuleLists() };
-    if on {
-        RULES.with_borrow(|r| r.iter().for_each(|rules| unsafe { controller.addContentRuleList(rules) }));
+    // Ours are the only rule lists and scripts on normal tabs.
+    unsafe {
+        controller.removeAllContentRuleLists();
+        controller.removeAllUserScripts();
     }
+    if on {
+        add(controller);
+    }
+    // Removing all scripts also took out the password manager's: put it back.
+    crate::browser::add_capture_script(controller);
 }
 
 /// Loads the compiled rules (compiling them on first launch), then adds them to the
@@ -76,8 +132,9 @@ pub fn start(shared: Retained<WKUserContentController>) {
     let ready = move |list: *mut WKContentRuleList| {
         // unsafe: WebKit hands us a valid object or null; retain keeps it alive.
         let Some(list) = (unsafe { Retained::retain(list) }) else { return };
+        // unsafe: adds a valid compiled rule list (the script was added at setup).
+        unsafe { shared.addContentRuleList(&list) };
         RULES.set(Some(list));
-        apply(&shared);
     };
     let store2 = store.clone();
     let id2 = id.clone();
@@ -118,7 +175,7 @@ mod tests {
     fn rules_cover_each_domain_with_escaped_dots() {
         let json: serde_json::Value = serde_json::from_str(&rules_json("# c\n\nads.example.com\nx.net\n")).unwrap();
         let rules = json.as_array().unwrap();
-        assert_eq!(rules.len(), 2);
+        assert_eq!(rules.len(), 6); // 2 domains + 3 YouTube request rules + 1 hiding rule
         assert_eq!(rules[0]["trigger"]["url-filter"], "^https?://([^/]+\\.)?ads\\.example\\.com[:/]");
         assert_eq!(rules[0]["action"]["type"], "block");
         assert!(domains(LIST).len() > 50);

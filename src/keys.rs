@@ -52,13 +52,17 @@ pub const ACTIONS: &[Action] = &[
     a("zoom_reset", "Actual size", "zoomReset:", "cmd+0", "Page", "Back to 100% for this site."),
     a("reader", "Reader mode", "readerMode:", "cmd+shift+r", "Page", "Show an article as clean text. Press again to go back."),
     a("pip", "Picture in picture", "pictureInPicture:", "cmd+shift+p", "Page", "Pop the page's video into a floating window that stays over other apps."),
+    a("split_right", "Split screen: right", "splitRight:", "alt+right", "Page", "Show two tabs side by side, or move to the right one. Option+← does the left."),
+    a("split_left", "Split screen: left", "splitLeft:", "alt+left", "Page", ""),
+    a("split_close", "Close split screen", "splitClose:", "alt+up", "Page", "Back to one tab: the side you're on fills the screen."),
+    a("signin", "Quick sign-in", "quickSignIn:", "cmd+shift+l", "Saved", "Pick a saved login or account; Gen Z fills in the email and password and signs you in."),
     a("bookmark", "Bookmark page", "addBookmark:", "cmd+d", "Saved", "Save the current page. Press again to remove it."),
     a("bookmarks", "Bookmarks", "showBookmarks:", "cmd+b", "Saved", "Search your bookmarks. Return opens one, Cmd+Backspace deletes it."),
     a("import", "Import bookmarks", "importBookmarks:", "", "Saved", "Bring in bookmarks from Chrome, Safari, Firefox, Brave, Edge, Arc or an exported file."),
     a("history", "History", "showHistory:", "cmd+y", "Saved", "Search pages you visited."),
     a("downloads", "Downloads", "showDownloads:", "cmd+shift+j", "Saved", "Your downloads. Return opens one, Cmd+Return shows it in Finder."),
     a("palette", "Command palette", "commandPalette:", "cmd+k", "App", "Every action by name, with its shortcut. The fastest way to find anything."),
-    a("settings", "Settings", "openSettings:", "cmd+,", "App", "This guide, shortcuts, search, bookmarks and privacy."),
+    a("settings", "Settings", "openSettings:", "cmd+,", "App", "This guide, shortcuts, search, bookmarks, passwords and privacy."),
     a("tour", "Welcome tour", "showTour:", "", "App", "Replay the tour from your first launch."),
     a("hide", "Hide Gen Z", "hide:", "cmd+h", "App", "Hide the browser to get to other apps. Cmd+Tab also works."),
     a("quit", "Quit", "terminate:", "cmd+q", "App", "Quit. Your tabs come back next time."),
@@ -119,8 +123,14 @@ impl Shortcut {
             }
             None => return None,
         };
-        // A shortcut without Cmd or Ctrl would steal plain typing from web pages.
-        (s.cmd || s.ctrl).then_some(s)
+        s.allowed().then_some(s)
+    }
+
+    /// A shortcut must not steal plain typing from web pages: it needs Cmd or Ctrl, or
+    /// Option with a key that types nothing (an arrow or F-key, e.g. Option+→).
+    pub fn allowed(&self) -> bool {
+        let special = self.key.chars().next().is_some_and(|c| ('\u{F700}'..='\u{F70F}').contains(&c));
+        self.cmd || self.ctrl || (self.alt && special)
     }
 
     /// Back to the config-file form, e.g. "cmd+shift+n".
@@ -235,6 +245,8 @@ mod tests {
         assert_eq!(Shortcut::parse("shift+a"), None); // would steal typing
         assert_eq!(Shortcut::parse("cmd+hyper+a"), None);
         assert_eq!(Shortcut::parse("cmd+enter-key"), None);
+        assert_eq!(Shortcut::parse("alt+a"), None); // Option+letter types characters
+        assert_eq!(Shortcut::parse("alt+left").unwrap().symbols(), "⌥←");
     }
 
     #[test]

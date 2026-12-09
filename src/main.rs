@@ -6,12 +6,14 @@
 //! Rust can't check Apple's rules for us (right thread, right argument types, object
 //! lifetimes). Each `unsafe` block below says why that one is fine.
 
+mod accounts;
 mod adblock;
 mod browser;
 mod config;
 mod home;
 mod hotkey;
 mod import;
+mod passwords;
 mod input;
 mod keys;
 mod store;
@@ -64,8 +66,13 @@ fn main() {
     // binary started from the terminal would otherwise get no focus at all.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
-    // NSScreen::frame is the whole display in points, menu bar area included.
-    let frame = NSScreen::mainScreen(mtm).expect("no screen").frame();
+    // NSScreen::frame is the whole display in points; visibleFrame leaves out the menu
+    // bar (and the Dock). The window fills everything below the menu bar, which stays
+    // on screen. The Dock hides itself (below), so the window keeps the bottom edge.
+    let screen = NSScreen::mainScreen(mtm).expect("no screen");
+    let mut frame = screen.frame();
+    let visible = screen.visibleFrame();
+    frame.size.height = visible.origin.y + visible.size.height - frame.origin.y;
     // unsafe: `msg_send!` sends a raw Objective-C message, and Rust can't check that the
     // method name and argument types are right. They match NSWindow's documented
     // initWithContentRect:styleMask:backing:defer: initializer. We call it this way
@@ -99,18 +106,16 @@ fn main() {
 
     #[allow(deprecated)] // the replacement, `activate`, won't take focus from the terminal that launched us
     app.activateIgnoringOtherApps(true);
-    // While the browser is in front the Dock and menu bar are tucked away, but they slide
-    // in when the pointer touches the bottom or top edge, so other apps stay one move away.
-    app.setPresentationOptions(
-        NSApplicationPresentationOptions::AutoHideDock | NSApplicationPresentationOptions::AutoHideMenuBar,
-    );
+    // While the browser is in front the Dock is tucked away; it slides in when the
+    // pointer touches the bottom edge. The menu bar stays visible.
+    app.setPresentationOptions(NSApplicationPresentationOptions::AutoHideDock);
     // Starts the macOS event loop. It never returns: Cmd+Q ends the process.
     app.run();
 }
 
-/// The menu bar is hidden, but its key equivalents still work, so menu items are how
-/// shortcuts reach the app. The menu is built from the action table in keys.rs, with
-/// each action's shortcut as set in config.toml. Items with a target call that object
+/// Menu items are how shortcuts reach the app. The menus are built from the action
+/// table in keys.rs, one menu per group, with each action's shortcut as set in
+/// config.toml. The first menu is the app menu (shown in bold with the app's name). Items with a target call that object
 /// (our Browser). Items without one go to whatever has keyboard focus: that's how Cmd+C
 /// reaches the page or the command bar, and how Quit and Hide reach the app.
 pub fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMenu> {
@@ -150,11 +155,17 @@ pub fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<
         ("Paste", sel!(paste:), "v", cmd),
         ("Select All", sel!(selectAll:), "a", cmd),
     ];
-    add_menu("Edit", edit.iter().map(|(n, a, k, m)| item(n, *a, k, *m, None)).collect());
+    let edit: Vec<_> = edit.iter().map(|(n, a, k, m)| item(n, *a, k, *m, None)).collect();
 
-    let mut actions = Vec::new();
+    let mut groups: Vec<(&str, Vec<Retained<NSMenuItem>>)> = Vec::new();
     for action in keys::ACTIONS {
-        let Some(keys) = browser.shortcut(action.id) else { continue };
+        let keys = browser.shortcut(action.id).unwrap_or(keys::Shortcut {
+            key: String::new(), // no shortcut: still listed, chosen with the mouse
+            cmd: false,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        });
         let mut mods = NSEventModifierFlags::empty();
         for (on, flag) in [
             (keys.cmd, NSEventModifierFlags::Command),
@@ -173,8 +184,19 @@ pub fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<
         if let Some(n) = action.id.strip_prefix("tab_").and_then(|n| n.parse().ok()) {
             entry.setTag(n);
         }
-        actions.push(entry);
+        match groups.iter_mut().find(|(g, _)| *g == action.group) {
+            Some((_, list)) => list.push(entry),
+            None => groups.push((action.group, vec![entry])),
+        }
     }
-    add_menu("Gen Z", actions);
+    // App first (it becomes the app menu), then Edit, then the rest in table order.
+    if let Some(i) = groups.iter().position(|(g, _)| *g == "App") {
+        let (_, app_items) = groups.remove(i);
+        add_menu("Gen Z", app_items);
+    }
+    add_menu("Edit", edit);
+    for (group, list) in groups {
+        add_menu(group, list);
+    }
     bar
 }

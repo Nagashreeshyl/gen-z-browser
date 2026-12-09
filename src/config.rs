@@ -61,7 +61,7 @@ impl Default for Config {
 }
 
 pub fn path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/genz/config.toml")
+    crate::store::dir().join("config.toml")
 }
 
 /// A missing file means defaults; a broken file is reported and also means defaults,

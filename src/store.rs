@@ -15,6 +15,11 @@ pub struct Entry {
 }
 
 pub fn dir() -> PathBuf {
+    // GENZ_DIR moves all of Gen Z's files elsewhere: used by tests so they never touch
+    // your real bookmarks, history or settings.
+    if let Some(dir) = std::env::var_os("GENZ_DIR") {
+        return PathBuf::from(dir);
+    }
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/genz")
 }
 

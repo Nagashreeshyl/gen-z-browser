@@ -350,3 +350,48 @@ The owner asked for these, plus picks from my recommended list.
 **Memory cost**
 - Zero Rust code runs per request.
 - Blocked ads never download, so this saves memory.
+
+## Owner's test round: ⌘T toggle, suggestions, YouTube ads, menu bar, split screen, quick sign-in, password manager
+
+The owner tested the installed app and asked for these. ⌘, did nothing in it only because /Applications still had the build from before Settings existed; it's rebuilt now.
+
+**Built**
+- **⌘T toggles**: pressed again while the new-tab bar is open, it closes the bar.
+- **Google suggestions** in the ⌘T and ⌘L bar, listed below your tabs, bookmarks and history. Answers for text you've since changed are dropped. Private tabs never send what you type.
+- **YouTube ads**:
+  - `src/youtube.js` mutes and skips in-video ads, then restores sound and speed.
+  - Content rules hide YouTube's sponsored cards and banners, and block its ad request paths.
+- **Menu bar stays visible**: the window fills the space below it, and only the Dock auto-hides. The menus are now one per group (Gen Z, Edit, Tabs, Page, Saved).
+- **Split screen**:
+  - ⌥→ or ⌥← moves the page to one half. The empty half shows your open tabs; pick one, or type an address to open a new page there.
+  - Once split, ⌥←/⌥→ or a click moves between sides, and ⌥↑ returns to one page.
+  - Shortcuts may now be Option plus an arrow or F-key, never Option plus a letter (that types characters).
+- **Quick sign-in (⌘⇧L)**: pick a saved login for this site, or one of your sign-up accounts (Settings → Passwords). `src/fill.js` fills the email and every password field, then submits, or focuses the first empty required field instead.
+- **Password manager** (`src/passwords.rs`, `src/capture.js`):
+  - When you sign in on an https page, Gen Z asks "Save password?".
+  - Logins are saved as Keychain Internet passwords and filled by ⌘⇧L.
+  - Settings lists them and can remove them.
+  - The capture script runs in WebKit's separate client world. Its message handler is registered for that world only, so page scripts can't post fake logins.
+  - Private tabs aren't captured.
+  - Passwords are never filled on plain http pages, except localhost for your own dev sites.
+
+**Tested**
+- `cargo test`: 40 tests. New ones cover the Option-arrow rule, Google's suggestion format, the YouTube rules, email checks, and login site matching; the last one caught a www/uppercase bug.
+- Live, with `GENZ_DIR` (a new test-only override) keeping all app files in a throwaway folder:
+  - suggestions for "dilhaa";
+  - ⌘T closing the bar;
+  - the menu bar staying visible;
+  - split screen with the picker on the empty half;
+  - a local test sign-in page: the save prompt appeared, the login went to the real Keychain, and ⌘⇧L filled and submitted it;
+  - adding and removing an account in Settings, checking the Keychain each time. Both test items were removed and confirmed gone with `security find-…`;
+  - a YouTube video playing with no ad or sponsored card.
+
+**Not done or limits**
+- Apple's **Passwords app** (iCloud Keychain) can only be written by apps signed with a paid Apple Developer account and the keychain-sharing entitlement. Gen Z is ad-hoc signed, so its logins live in the Mac's login Keychain (visible in Keychain Access) and don't sync to iPhone.
+- After each rebuild, macOS may ask once to let Gen Z read a password, because ad-hoc signatures change with every build.
+- The YouTube skipper depends on YouTube's class names and may need updating when YouTube changes them.
+
+**Memory cost**
+- `security-framework` and `-sys` are thin bindings to the system Keychain library, which run only on save or fill.
+- The suggestion requests are small JSON fetches, one per keystroke.
+- The YouTube check runs 4 times a second, on YouTube only.

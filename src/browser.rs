@@ -35,7 +35,7 @@ use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation,
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
     WKNavigationResponsePolicy, WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
-    WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKContentWorld, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
 use crate::config::Config;
@@ -45,6 +45,8 @@ use crate::input;
 use crate::keys::{self, Shortcut};
 use crate::store::{self, Bookmarks, Entry, History};
 use crate::tabs::{self, Mru, TabId};
+use crate::accounts;
+use crate::passwords;
 use crate::zoom::{self, Zooms};
 
 /// What the command bar is open for.
@@ -67,6 +69,12 @@ enum Mode {
     Downloads,
     /// Pick a browser (or an exported file) to import bookmarks from.
     Import,
+    /// ⌘⇧L: pick a saved account to sign in with.
+    Accounts,
+    /// You just signed in somewhere: save that password?
+    SavePassword,
+    /// Split screen's empty side: pick an open tab, or type an address, to show there.
+    SplitPick,
 }
 
 /// What choosing a list row does.
@@ -80,6 +88,12 @@ enum Pick {
     Download(usize),
     /// An index into `import::detect()`, or None for "From a bookmarks file…".
     Import(Option<usize>),
+    /// A saved account's email.
+    Account(String),
+    /// A website login saved by the password manager.
+    Login(passwords::Login),
+    /// Save the offered password (true) or not.
+    SavePassword(bool),
 }
 
 /// One row of the bar's list: a short lead (tab number), a title, a right-hand note.
@@ -112,6 +126,8 @@ const PANEL_HOST: &str = "app.genz.local";
 const WELCOME_HTML: &str = include_str!("welcome.html");
 const SETTINGS_HTML: &str = include_str!("settings.html");
 const READER_JS: &str = include_str!("reader.js");
+const FILL_JS: &str = include_str!("fill.js");
+const CAPTURE_JS: &str = include_str!("capture.js");
 const PIP_JS: &str = include_str!("pip.js");
 
 /// A tab. Its web view exists only while the tab is loaded: tabs restored from the last
@@ -165,6 +181,12 @@ pub struct Ivars {
     current: Cell<Option<TabId>>,
     next_id: Cell<TabId>,
     mru: RefCell<Mru>,
+    /// Split screen: the tabs on the left and right. `current` is the side you're on.
+    split: Cell<Option<(TabId, TabId)>>,
+    /// Splitting, waiting for a tab for the empty side: Some(true) = the right side.
+    pending_split: Cell<Option<bool>>,
+    /// A login just sent from a page, waiting for "Save password?".
+    offer: RefCell<Option<(passwords::Login, String)>>,
     /// While Ctrl is held after Ctrl+Tab: how many steps back in MRU order we are.
     cycle: Cell<Option<isize>>,
     /// The bar's list and which row is selected (None = nothing picked yet: Return
@@ -221,7 +243,13 @@ define_class!(
     impl Browser {
         #[unsafe(method(newTab:))]
         fn new_tab_action(&self, _sender: Option<&AnyObject>) {
-            self.open_bar(Mode::NewTab);
+            // ⌘T again while the new-tab bar is open closes it.
+            let iv = self.ivars();
+            if !iv.bar.isHidden() && iv.mode.get() == Mode::NewTab {
+                self.hide_bar();
+            } else {
+                self.open_bar(Mode::NewTab);
+            }
         }
 
         #[unsafe(method(newPrivateTab:))]
@@ -266,6 +294,26 @@ define_class!(
         #[unsafe(method(showDownloads:))]
         fn downloads_action(&self, _sender: Option<&AnyObject>) {
             self.open_bar(Mode::Downloads);
+        }
+
+        #[unsafe(method(splitRight:))]
+        fn split_right_action(&self, _sender: Option<&AnyObject>) {
+            self.split_to(true);
+        }
+
+        #[unsafe(method(splitLeft:))]
+        fn split_left_action(&self, _sender: Option<&AnyObject>) {
+            self.split_to(false);
+        }
+
+        #[unsafe(method(splitClose:))]
+        fn split_close_action(&self, _sender: Option<&AnyObject>) {
+            self.split_close();
+        }
+
+        #[unsafe(method(quickSignIn:))]
+        fn quick_sign_in_action(&self, _sender: Option<&AnyObject>) {
+            self.quick_sign_in();
         }
 
         #[unsafe(method(openSettings:))]
@@ -532,7 +580,12 @@ define_class!(
     unsafe impl WKScriptMessageHandler for Browser {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn message(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
-            self.panel_message(message);
+            // unsafe: a plain getter.
+            if unsafe { message.name() }.to_string() == "genzPassword" {
+                self.password_message(message);
+            } else {
+                self.panel_message(message);
+            }
         }
     }
 
@@ -680,6 +733,9 @@ impl Browser {
             home: RefCell::new(None),
             home_video: RefCell::new(saved_video.filter(|s| !s.is_empty())),
             panel: RefCell::new(None),
+            split: Cell::new(None),
+            pending_split: Cell::new(None),
+            offer: RefCell::new(None),
             recording: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
@@ -692,6 +748,18 @@ impl Browser {
         // main() keeps it alive for the life of the app.
         unsafe { this.ivars().field.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         window.setContentView(Some(&this.ivars().root));
+        // The password manager hears about sign-ins from normal tabs (not private ones).
+        // unsafe: a plain getter, then registers `this` for "genzPassword" messages from
+        // our own script world only, so page scripts can't post them.
+        unsafe {
+            let controller = this.ivars().web_config.userContentController();
+            add_capture_script(&controller);
+            controller.addScriptMessageHandler_contentWorld_name(
+                ProtocolObject::from_ref(&*this),
+                &WKContentWorld::defaultClientWorld(mtm),
+                &NSString::from_str("genzPassword"),
+            );
+        }
         this.restore_session();
         // unsafe: a plain getter; the controller is shared by every normal tab.
         crate::adblock::start(unsafe { this.ivars().web_config.userContentController() });
@@ -758,6 +826,17 @@ impl Browser {
                     browser.show(id);
                 }
                 std::ptr::null_mut()
+            } else if key_down
+                && bar_hidden
+                && let Some(i) = browser.option_shortcut(e)
+            {
+                // Option-only shortcuts (Option+arrows for split screen). Web pages would
+                // take these keys before the menu sees them, so they're caught here.
+                browser.run_action(i);
+                std::ptr::null_mut()
+            } else if e.r#type() == NSEventType::LeftMouseDown {
+                browser.split_click(e.locationInWindow().x);
+                event.as_ptr()
             } else if key_down && bar_hidden && !iv.lock_screen.isHidden() && e.keyCode() == KEY_RETURN {
                 browser.unlock_current();
                 std::ptr::null_mut()
@@ -772,10 +851,26 @@ impl Browser {
         // own reference to it. The returned token must stay alive to keep the monitor.
         unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::KeyDown | NSEventMask::FlagsChanged,
+                NSEventMask::KeyDown | NSEventMask::FlagsChanged | NSEventMask::LeftMouseDown,
                 &handler,
             )
         }
+    }
+
+    /// The action whose shortcut is this Option key press (no Cmd or Ctrl), if any.
+    fn option_shortcut(&self, e: &NSEvent) -> Option<usize> {
+        let flags = e.modifierFlags();
+        if !flags.contains(NSEventModifierFlags::Option)
+            || flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+        {
+            return None;
+        }
+        let key = crate::hotkey::key_for(e.keyCode())?;
+        let shift = flags.contains(NSEventModifierFlags::Shift);
+        let bindings = self.ivars().bindings.borrow();
+        keys::ACTIONS.iter().position(|a| {
+            bindings.get(a.id).cloned().flatten().is_some_and(|s| s.alt && !s.cmd && !s.ctrl && s.shift == shift && s.key == key)
+        })
     }
 
     // ---------- tabs ----------
@@ -843,35 +938,64 @@ impl Browser {
     }
 
     /// Puts tab `id` on screen without changing MRU order (used while Ctrl+Tab cycles).
-    /// Only the visible page is in the view tree. An unloaded tab loads now.
+    /// Only visible pages are in the view tree. An unloaded tab loads now. In split
+    /// screen, `id` replaces the side you're on (or just gets the focus if it's showing).
     fn display(&self, id: TabId) {
         let iv = self.ivars();
-        let Some(pos) = self.tab_index(id) else { return };
+        if self.tab_index(id).is_none() {
+            return;
+        }
         self.drop_home();
         let old = iv.current.get();
+        if let Some((left, right)) = iv.split.get()
+            && id != left
+            && id != right
+        {
+            iv.split.set(Some(if old == Some(left) { (id, right) } else { (left, id) }));
+        }
+        let visible: Vec<TabId> = match iv.split.get() {
+            Some((left, right)) => vec![left, right],
+            None => vec![id],
+        };
         let tabs = iv.tabs.borrow();
-        if let Some(old) = old.and_then(|o| tabs.iter().find(|t| t.id == o)) {
-            if let Some(view) = old.view.borrow().as_ref() {
-                view.removeFromSuperview();
-            }
-            // Leaving a private tab locks it.
-            if old.private && old.id != id {
-                old.locked.set(true);
+        for tab in tabs.iter() {
+            if !visible.contains(&tab.id) {
+                if let Some(view) = tab.view.borrow().as_ref() {
+                    view.removeFromSuperview();
+                }
+                // Leaving a private tab locks it.
+                if tab.private && Some(tab.id) == old {
+                    tab.locked.set(true);
+                }
             }
         }
-        let tab = &tabs[pos];
-        let existing = tab.view.borrow().clone();
-        let view = existing.unwrap_or_else(|| {
-            let config = if tab.private { make_config(self.mtm(), true) } else { iv.web_config.clone() };
-            let view = self.make_web_view(&config);
-            load(&view, &tab.url.borrow());
-            *tab.view.borrow_mut() = Some(view.clone());
-            view
-        });
-        let locked = tab.locked.get();
+        let bounds = iv.root.bounds();
+        let half = (bounds.size.width / 2.0).round();
+        let mut focus = None;
+        for (side, shown) in visible.iter().enumerate() {
+            let Some(tab) = tabs.iter().find(|t| t.id == *shown) else { continue };
+            let existing = tab.view.borrow().clone();
+            let view = existing.unwrap_or_else(|| {
+                let config = if tab.private { make_config(self.mtm(), true) } else { iv.web_config.clone() };
+                let view = self.make_web_view(&config);
+                load(&view, &tab.url.borrow());
+                *tab.view.borrow_mut() = Some(view.clone());
+                view
+            });
+            self.put_on_screen(&view);
+            if visible.len() == 2 {
+                // Two pages side by side, with a 1-point gap between them.
+                let x = if side == 0 { 0.0 } else { half + 1.0 };
+                let width = if side == 0 { half } else { bounds.size.width - half - 1.0 };
+                view.setFrame(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, bounds.size.height)));
+            }
+            if tab.id == id {
+                focus = Some((view, tab.locked.get()));
+            }
+        }
         drop(tabs);
-        self.put_on_screen(&view);
         iv.current.set(Some(id));
+        let Some((view, locked)) = focus else { return };
         iv.lock_screen.setHidden(!locked);
         if iv.bar.isHidden() {
             if locked {
@@ -889,6 +1013,145 @@ impl Browser {
         iv.root.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Below, Some(&iv.lock_screen));
     }
 
+    /// Option+→ / Option+←: split the screen; the empty side lists your tabs to pick
+    /// one for it. Already split, move to that side.
+    fn split_to(&self, right: bool) {
+        let iv = self.ivars();
+        if self.page().is_none() {
+            self.toast("Open a page first, then split the screen");
+            return;
+        };
+        if let Some((left, other)) = iv.split.get() {
+            self.show(if right { other } else { left });
+            return;
+        }
+        // This page moves to one half; the empty half shows the tab list.
+        iv.pending_split.set(Some(right));
+        self.open_bar(Mode::SplitPick);
+        if let Some(view) = self.page() {
+            let bounds = iv.root.bounds();
+            let half = (bounds.size.width / 2.0).round();
+            let x = if right { 0.0 } else { half + 1.0 };
+            view.setFrame(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(half - 1.0, bounds.size.height)));
+        }
+    }
+
+    /// The tab for the empty side was picked: show both.
+    fn finish_split(&self, other: TabId) {
+        let iv = self.ivars();
+        let (Some(right), Some(current)) = (iv.pending_split.take(), iv.current.get()) else { return };
+        iv.bar.setHidden(true);
+        if other != current {
+            iv.split.set(Some(if right { (current, other) } else { (other, current) }));
+            self.toast("Split screen: ⌥← ⌥→ to move, ⌥↑ to close");
+        }
+        self.show(other);
+    }
+
+    /// Splitting was cancelled (Esc, or another bar opened): the page fills the screen again.
+    fn cancel_split(&self) {
+        let iv = self.ivars();
+        if iv.pending_split.take().is_some()
+            && let Some(id) = iv.current.get()
+        {
+            self.display(id);
+        }
+    }
+
+    // ---------- quick sign-in ----------
+
+    fn quick_sign_in(&self) {
+        let Some(view) = self.page() else {
+            self.toast("Open the site's sign-in or sign-up page first");
+            return;
+        };
+        let host = host_of(&url_of(&view));
+        if passwords::for_host(&host).is_empty() && accounts::list().is_empty() {
+            self.toast("Nothing saved yet. Sign in once and Gen Z offers to save it, or add accounts in Settings");
+        } else {
+            self.open_bar(Mode::Accounts);
+        }
+    }
+
+    /// Fills the page's sign-in or sign-up form with this login and submits it.
+    fn sign_in(&self, user: &str, password: Option<String>) {
+        let Some(view) = self.page() else { return };
+        let url = url_of(&view);
+        // Never hand a password to a page that would send it unencrypted.
+        let local = url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1");
+        if !url.starts_with("https://") && !local {
+            self.toast("Gen Z only fills passwords on secure (https) pages");
+            return;
+        }
+        let Some(password) = password else {
+            self.toast("Couldn't read that password from the Keychain");
+            return;
+        };
+        let script = format!("{}({}, {})", FILL_JS.trim_end(), home::js_string(user), home::js_string(&password));
+        let browser = self.retain();
+        let user = user.to_string();
+        // The page is about to be sent this password; don't offer to save it again.
+        *self.ivars().offer.borrow_mut() = None;
+        self.run_js(&view, &script, move |result| {
+            let result = result.and_then(|r| r.downcast::<NSString>().ok()).map(|s| s.to_string());
+            browser.toast(&match result.as_deref() {
+                Some("submitted") => format!("Signing in as {user}"),
+                Some("missing") => "Filled in. Fill the empty field, then press Return".into(),
+                Some("filled") => format!("Filled in as {user}. Press Return to continue"),
+                _ => "No sign-in form found on this page".into(),
+            });
+        });
+    }
+
+    /// A page sent a login (from capture.js): offer to save it, unless it's saved already.
+    fn password_message(&self, message: &WKScriptMessage) {
+        // unsafe: plain property getters on a valid message.
+        let (view, frame, body) = unsafe { (message.webView(), message.frameInfo(), message.body()) };
+        let Some(view) = view else { return };
+        // unsafe: plain property getters.
+        let (main, https, host) = unsafe {
+            let origin = frame.securityOrigin();
+            (frame.isMainFrame(), origin.protocol().to_string() == "https", origin.host().to_string())
+        };
+        let is_tab = self.ivars().tabs.borrow().iter().any(|t| !t.private && t.view.borrow().as_deref().is_some_and(|v| std::ptr::eq(v, &*view)));
+        let local = host == "localhost" || host == "127.0.0.1"; // your own sites in development
+        let Some(text) = body.downcast::<NSString>().ok().filter(|_| main && (https || local) && is_tab) else { return };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text.to_string()) else { return };
+        let (Some(user), Some(password)) = (msg["user"].as_str(), msg["password"].as_str()) else { return };
+        if password.is_empty() {
+            return;
+        }
+        let login = passwords::Login { site: passwords::site_of(&host), user: user.to_string() };
+        if passwords::list().contains(&login) && passwords::get(&login).as_deref() == Some(password) {
+            return; // already saved, unchanged
+        }
+        *self.ivars().offer.borrow_mut() = Some((login, password.to_string()));
+        self.open_bar(Mode::SavePassword);
+    }
+
+    /// Option+↑: back to one tab, the side you're on.
+    fn split_close(&self) {
+        let iv = self.ivars();
+        if iv.split.take().is_some()
+            && let Some(id) = iv.current.get()
+        {
+            self.display(id);
+        }
+    }
+
+    /// A click in split screen moves the focus to the side clicked.
+    fn split_click(&self, x: f64) {
+        let iv = self.ivars();
+        let Some((left, right)) = iv.split.get() else { return };
+        if !iv.bar.isHidden() || self.home_on_screen() {
+            return;
+        }
+        let id = if x < iv.root.bounds().size.width / 2.0 { left } else { right };
+        if iv.current.get() != Some(id) {
+            self.show(id);
+        }
+    }
+
     fn close_tab(&self) {
         let iv = self.ivars();
         if self.home_on_screen() && iv.bar.isHidden() {
@@ -902,6 +1165,7 @@ impl Browser {
             view.removeFromSuperview();
         }
         drop(removed);
+        iv.split.set(None);
         iv.mru.borrow_mut().remove(id);
         iv.current.set(None);
         iv.lock_screen.setHidden(true);
@@ -1335,6 +1599,8 @@ impl Browser {
             "bookmarks": bookmarks,
             "browsers": import::detect().into_iter().map(|f| f.name).collect::<Vec<_>>(),
             "history": iv.history.borrow().list.len(),
+            "accounts": accounts::list(),
+            "passwords": passwords::list().into_iter().map(|l| serde_json::json!({ "site": l.site, "user": l.user })).collect::<Vec<_>>(),
             "adblock": cfg.adblock,
             "message": message,
         });
@@ -1409,6 +1675,12 @@ impl Browser {
                 save(&Change::Bool("adblock", on))
                     .map(|()| if on { "Blocking ads. Reload a page to see it." } else { "Ads allowed." }.into())
             }
+            "addAccount" => {
+                accounts::add(&text("email"), &text("password")).map(|()| "Account saved. ⌘⇧L on a sign-in page uses it.".into())
+            }
+            "deleteAccount" => accounts::remove(&text("email")).map(|()| "Account removed.".into()),
+            "deletePassword" => passwords::remove(&passwords::Login { site: text("site"), user: text("user") })
+                .map(|()| "Password removed.".into()),
             "clearHistory" => {
                 iv.history.borrow_mut().clear();
                 Ok("History cleared.".into())
@@ -1471,8 +1743,8 @@ impl Browser {
             alt: flags.contains(NSEventModifierFlags::Option),
             ctrl: flags.contains(NSEventModifierFlags::Control),
         });
-        let Some(shortcut) = shortcut.filter(|s| s.cmd || s.ctrl) else {
-            self.push_state("Use ⌘ or ⌃ together with a key. Esc cancels.");
+        let Some(shortcut) = shortcut.filter(Shortcut::allowed) else {
+            self.push_state("Use ⌘ or ⌃ with a key, or ⌥ with an arrow. Esc cancels.");
             return;
         };
         let Some(id) = iv.recording.borrow_mut().take() else { return };
@@ -1629,6 +1901,9 @@ impl Browser {
 
     fn open_bar(&self, mode: Mode) {
         let iv = self.ivars();
+        if mode != Mode::SplitPick {
+            self.cancel_split();
+        }
         self.close_panel();
         iv.mode.set(mode);
         let current_url = self.page().map(|v| url_of(&v)).unwrap_or_default();
@@ -1643,6 +1918,9 @@ impl Browser {
             Mode::History => (String::new(), "Search history", "clock"),
             Mode::Downloads => (String::new(), "Search downloads", "arrow.down.circle"),
             Mode::Import => (String::new(), "Import bookmarks from", "square.and.arrow.down"),
+            Mode::Accounts => (String::new(), "Sign in as", "person.crop.circle"),
+            Mode::SavePassword => (String::new(), "Save this password in your Keychain?", "key"),
+            Mode::SplitPick => (String::new(), "Open here: pick a tab or type an address", "rectangle.split.2x1"),
         };
         if matches!(mode, Mode::NewTab | Mode::NewPrivate) {
             self.show_home(); // a new tab starts from the home page
@@ -1667,7 +1945,15 @@ impl Browser {
     fn layout_bar(&self, rows: usize) {
         let iv = self.ivars();
         let area = iv.root.bounds().size;
-        let width = (area.width - 80.0).min(BAR_WIDTH);
+        // While splitting, the bar sits in the middle of the empty half.
+        let (left, span) = match (iv.mode.get(), iv.pending_split.get()) {
+            (Mode::SplitPick, Some(right)) => {
+                let half = (area.width / 2.0).round();
+                (if right { half } else { 0.0 }, half)
+            }
+            _ => (0.0, area.width),
+        };
+        let width = (span - 80.0).min(BAR_WIDTH);
         let list = if rows > 0 { rows as f64 * ROW_HEIGHT + 16.0 } else { 0.0 };
         let height = BAR_HEIGHT + list;
         // The bar's top edge stays put as it grows. Find sits near the top, out of the
@@ -1677,7 +1963,7 @@ impl Browser {
             _ => (area.height * 0.66).round(),
         };
         iv.bar.setFrame(NSRect::new(
-            NSPoint::new(((area.width - width) / 2.0).round(), (top - height).round()),
+            NSPoint::new((left + (span - width) / 2.0).round(), (top - height).round()),
             NSSize::new(width, height),
         ));
         iv.glass.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
@@ -1719,7 +2005,48 @@ impl Browser {
             }
             Mode::Downloads => (self.download_list(&query), "No downloads yet"),
             Mode::Import => (import_list(&query), ""),
+            Mode::Accounts => {
+                let q = query.to_lowercase();
+                let host = self.page().map(|v| host_of(&url_of(&v))).unwrap_or_default();
+                // This site's saved logins first, then your sign-up accounts.
+                let mut list: Vec<Item> = passwords::for_host(&host)
+                    .into_iter()
+                    .filter(|l| l.user.to_lowercase().contains(&q))
+                    .map(|l| Item {
+                        lead: String::new(),
+                        title: if l.user.is_empty() { "(no username)".into() } else { l.user.clone() },
+                        trail: format!("Saved for {}", l.site),
+                        pick: Some(Pick::Login(l)),
+                    })
+                    .collect();
+                list.extend(accounts::list().into_iter().filter(|e| e.to_lowercase().contains(&q)).map(|e| Item {
+                    lead: String::new(),
+                    title: e.clone(),
+                    trail: "Account".into(),
+                    pick: Some(Pick::Account(e)),
+                }));
+                (list, "No saved login matches")
+            }
+            Mode::SavePassword => {
+                let list = iv.offer.borrow().as_ref().map_or_else(Vec::new, |(l, _)| {
+                    let who = if l.user.is_empty() { String::new() } else { format!(" for {}", l.user) };
+                    vec![
+                        Item { lead: String::new(), title: format!("Save password{who} on {}", l.site), trail: "Keychain".into(), pick: Some(Pick::SavePassword(true)) },
+                        Item { lead: String::new(), title: "Not now".into(), trail: "Esc".into(), pick: Some(Pick::SavePassword(false)) },
+                    ]
+                });
+                (list, "")
+            }
+            Mode::SplitPick => {
+                let current = iv.current.get();
+                let list = self.tab_list(&query).into_iter().filter(|i| !matches!(i.pick, Some(Pick::Tab(t)) if Some(t) == current)).collect();
+                (list, "Type an address and press Return to open it here")
+            }
             Mode::NewTab | Mode::NewPrivate | Mode::EditUrl if !query.trim().is_empty() => {
+                // Private tabs don't send what you type to Google.
+                if mode != Mode::NewPrivate {
+                    self.fetch_suggestions(&query);
+                }
                 (self.suggestions(&query), "")
             }
             _ => (Vec::new(), ""),
@@ -1825,6 +2152,54 @@ impl Browser {
         items
     }
 
+    /// Asks Google what people search for starting with `query`, and adds those below
+    /// your own tabs, bookmarks and history when the answer arrives. Answers for text
+    /// you've since changed are dropped.
+    fn fetch_suggestions(&self, query: &str) {
+        let q = query.trim();
+        // Addresses and slash commands need no search suggestions.
+        if q.starts_with('/') || (q.contains('.') && !q.contains(' ')) || q.contains("://") {
+            return;
+        }
+        let address = format!("https://suggestqueries.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q={}", input::encode(q));
+        let Some(url) = NSURL::URLWithString(&NSString::from_str(&address)) else { return };
+        let browser = self.retain();
+        let query = query.to_string();
+        // Runs later on the main thread (the session's queue).
+        let done = RcBlock::new(move |data: *mut NSData, _response: *mut NSURLResponse, _error: *mut NSError| {
+            // unsafe: NSURLSession passes null or a valid object.
+            let Some(data) = (unsafe { data.as_ref() }) else { return };
+            browser.got_suggestions(&query, &data.to_vec());
+        });
+        // unsafe: valid URL and block; the task keeps the block alive until it runs.
+        let task = unsafe { self.ivars().session.dataTaskWithURL_completionHandler(&url, &done) };
+        task.resume();
+    }
+
+    fn got_suggestions(&self, query: &str, body: &[u8]) {
+        let iv = self.ivars();
+        let still_typing = !iv.bar.isHidden()
+            && matches!(iv.mode.get(), Mode::NewTab | Mode::EditUrl)
+            && iv.field.stringValue().to_string() == query;
+        if !still_typing {
+            return;
+        }
+        let words = google_suggestions(body);
+        let mut items = iv.items.borrow_mut();
+        let room = ROWS.saturating_sub(items.len()).max(4);
+        let mut added = 0;
+        for word in words {
+            if added == room || word.eq_ignore_ascii_case(query.trim()) {
+                continue;
+            }
+            let Some(url) = input::resolve(&word, &iv.search.borrow(), &iv.slash) else { continue };
+            items.push(Item { lead: String::new(), title: word, trail: "Search".into(), pick: Some(Pick::Url(url)) });
+            added += 1;
+        }
+        drop(items);
+        self.draw_rows();
+    }
+
     fn move_selection(&self, delta: isize) {
         let iv = self.ivars();
         let count = iv.items.borrow().iter().filter(|i| i.pick.is_some()).count() as isize;
@@ -1878,6 +2253,7 @@ impl Browser {
     fn hide_bar(&self) {
         let iv = self.ivars();
         iv.bar.setHidden(true);
+        self.cancel_split();
         // Cmd+T showed the home page over the current tab; Esc goes back to that tab.
         if matches!(iv.mode.get(), Mode::NewTab | Mode::NewPrivate)
             && self.home_on_screen()
@@ -1906,7 +2282,39 @@ impl Browser {
             return;
         }
         let pick = iv.selected.get().and_then(|i| iv.items.borrow().get(i)?.pick.clone());
+        if mode == Mode::SplitPick {
+            let other = match pick {
+                Some(Pick::Tab(id)) => Some(id),
+                _ => input::resolve(&text, &iv.search.borrow(), &iv.slash).map(|url| {
+                    // A new tab, made without showing it; finish_split puts it on its side.
+                    let view = self.make_web_view(&iv.web_config);
+                    load(&view, &url);
+                    self.push_tab(Some(view), Entry { url, title: String::new() }, false)
+                }),
+            };
+            if let Some(other) = other {
+                self.finish_split(other);
+            }
+            return;
+        }
         match pick {
+            Some(Pick::Account(email)) => {
+                self.hide_bar();
+                self.sign_in(&email, accounts::password(&email));
+            }
+            Some(Pick::Login(login)) => {
+                self.hide_bar();
+                self.sign_in(&login.user, passwords::get(&login));
+            }
+            Some(Pick::SavePassword(save)) => {
+                self.hide_bar();
+                if let Some((login, password)) = iv.offer.borrow_mut().take().filter(|_| save) {
+                    match passwords::save(&login, &password) {
+                        Ok(()) => self.toast("Password saved in your Keychain. ⌘⇧L fills it next time"),
+                        Err(e) => self.toast(&e),
+                    }
+                }
+            }
             Some(Pick::Tab(id)) => {
                 iv.bar.setHidden(true);
                 self.show(id);
@@ -2005,6 +2413,33 @@ impl Browser {
 // ---------- helpers ----------
 
 /// The Objective-C method name for an action, e.g. "newTab:".
+/// Google's suggestion answer is `["what you typed", ["suggestion", …]]`.
+fn google_suggestions(body: &[u8]) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    value[1].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
+}
+
+/// The host of an address ("https://www.x.com/a" → "www.x.com").
+fn host_of(url: &str) -> String {
+    NSURL::URLWithString(&NSString::from_str(url)).and_then(|u| u.host()).map(|h| h.to_string()).unwrap_or_default()
+}
+
+/// The password manager's login catcher, in our own script world. Normal tabs only.
+pub fn add_capture_script(controller: &WKUserContentController) {
+    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    // unsafe: plain constructors with valid arguments.
+    unsafe {
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(CAPTURE_JS),
+            WKUserScriptInjectionTime::AtDocumentEnd,
+            true,
+            &WKContentWorld::defaultClientWorld(mtm),
+        );
+        controller.addUserScript(&script);
+    }
+}
+
 pub fn selector(name: &str) -> Sel {
     Sel::register(&std::ffi::CString::new(name).expect("selector names have no NUL byte"))
 }
@@ -2249,4 +2684,14 @@ fn url_of(view: &WKWebView) -> String {
 fn title_of(view: &WKWebView) -> String {
     // unsafe: reading the page title property; marked unsafe by the binding.
     unsafe { view.title() }.map(|s| s.to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_google_suggestions() {
+        let body = br#"["dilh",["dilhaara","dilhaara outstation"],[],{"x":1}]"#;
+        assert_eq!(super::google_suggestions(body), vec!["dilhaara", "dilhaara outstation"]);
+        assert!(super::google_suggestions(b"<html>").is_empty());
+    }
 }
