@@ -1,8 +1,7 @@
 //! Saved sign-in accounts for quick sign-in (⌘⇧L).
 //!
-//! The email addresses are listed in ~/.config/genz/accounts.txt. The passwords are
-//! never written to a file: they go into the macOS Keychain, the encrypted store
-//! Safari and Mail use, unlocked by your Mac login.
+//! The email addresses are listed in ~/.config/genz/accounts.txt. The passwords go in
+//! the encrypted password file (vault.rs), whose key is in the macOS Keychain.
 //!
 //! New crate: security-framework, Rust bindings to Apple's Security framework (the
 //! Keychain). It's a thin layer over a system library, so it adds almost nothing to
@@ -41,8 +40,7 @@ pub fn add(email: &str, password: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err("Type the password for this account.".into());
     }
-    passwords::set_generic_password(SERVICE, email, password.as_bytes())
-        .map_err(|e| format!("The Keychain didn't save it: {e}"))?;
+    crate::vault::set(&format!("account\t{email}"), Some(password))?;
     let mut all = list();
     if !all.iter().any(|e| e == email) {
         all.push(email.to_string());
@@ -51,17 +49,23 @@ pub fn add(email: &str, password: &str) -> Result<(), String> {
 }
 
 pub fn remove(email: &str) -> Result<(), String> {
-    // The Keychain item may already be gone (deleted in Keychain Access): fine.
+    crate::vault::set(&format!("account\t{email}"), None)?;
+    // An older version's Keychain copy, if any: may already be gone, which is fine.
     let _ = passwords::delete_generic_password(SERVICE, email);
     let all: Vec<String> = list().into_iter().filter(|e| e != email).collect();
     write(&all)
 }
 
-/// The password for a saved email. macOS may ask you to allow it the first time
-/// after Gen Z is updated.
+/// The password for a saved email. One saved by a version before 1.3 is read from
+/// the Keychain once more and moved into the password file.
 pub fn password(email: &str) -> Option<String> {
-    let bytes = passwords::get_generic_password(SERVICE, email).ok()?;
-    String::from_utf8(bytes).ok()
+    let name = format!("account\t{email}");
+    if let Some(p) = crate::vault::get(&name) {
+        return Some(p);
+    }
+    let p = String::from_utf8(passwords::get_generic_password(SERVICE, email).ok()?).ok()?;
+    let _ = crate::vault::set(&name, Some(&p));
+    Some(p)
 }
 
 fn write(all: &[String]) -> Result<(), String> {

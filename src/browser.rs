@@ -26,7 +26,7 @@ use objc2_app_kit::{
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSBundle, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSNotification,
+    NSArray, NSBundle, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSNotification,
     NSObject, NSObjectProtocol, NSOperationQueue, NSProgressReporting, NSRect, NSSize, NSPoint,
     NSString, NSURL, NSURLRequest, NSUUID, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
 };
@@ -36,6 +36,7 @@ use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation,
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
     WKNavigationResponsePolicy, WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
+    WKMediaCaptureType, WKPermissionDecision, WKSecurityOrigin, WKFrameInfo,
     WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKContentWorld, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
@@ -76,6 +77,8 @@ enum Mode {
     Accounts,
     /// You just signed in somewhere: save that password?
     SavePassword,
+    /// A site asks for the camera or microphone (video calls such as Google Meet).
+    Media,
     /// Split screen's empty side: pick an open tab, or type an address, to show there.
     SplitPick,
     /// ⌘⇧S: pick a space.
@@ -101,6 +104,8 @@ enum Pick {
     Login(passwords::Login),
     /// Save the offered password (true) or not.
     SavePassword(bool),
+    /// Let the asking site use the camera/microphone (true) or not.
+    Media(bool),
     /// An index into `SPACES`.
     Space(usize),
     /// The memory popup's first row: put every background tab to sleep.
@@ -173,6 +178,19 @@ struct Away {
     current: Option<TabId>,
 }
 
+/// A camera/microphone question: the site's host, what it wants, WebKit's callback.
+type MediaAsk = (String, isize, RcBlock<dyn Fn(WKPermissionDecision)>);
+
+/// A sign-in that went to a new page between the email step and the password step:
+/// the fill runs again when that page loads (for 20 seconds, on the same site).
+struct PendingFill {
+    view: Retained<WKWebView>,
+    site: String,
+    user: String,
+    password: String,
+    until: Instant,
+}
+
 /// A tab. Its web view exists only while the tab is loaded: tabs restored from the last
 /// session have just an address and title until you open them, so they cost no memory.
 struct Tab {
@@ -237,6 +255,15 @@ pub struct Ivars {
     split: Cell<Option<(TabId, TabId)>>,
     /// Splitting, waiting for a tab for the empty side: Some(true) = the right side.
     pending_split: Cell<Option<bool>>,
+    /// A site waiting to hear if it may use the camera/microphone: its host, what it
+    /// wants, and WebKit's answer callback.
+    media_ask: RefCell<Option<MediaAsk>>,
+    /// Sites you allowed this launch (host, what): they don't ask again until you quit.
+    media_ok: RefCell<Vec<(String, isize)>>,
+    /// A two-step sign-in waiting for its password page.
+    pending_fill: RefCell<Option<PendingFill>>,
+    /// Until then, don't offer to save a password: Gen Z itself just filled it.
+    quiet_until: Cell<Instant>,
     /// A login just sent from a page, waiting for "Save password?".
     offer: RefCell<Option<(passwords::Login, String)>>,
     /// While Ctrl is held after Ctrl+Tab: how many steps back in MRU order we are.
@@ -652,6 +679,32 @@ define_class!(
             // caller takes its own reference before the autorelease pool frees ours.
             Retained::autorelease_return(self.add_tab(config, private))
         }
+
+        /// A page called getUserMedia (camera/microphone). Without this WebKit refuses,
+        /// so video calls couldn't start. Gen Z asks you in the bar, once per site per launch.
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn media_permission(
+            &self,
+            _view: &WKWebView,
+            origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            kind: WKMediaCaptureType,
+            decide: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            // unsafe: plain property getter.
+            let host = unsafe { origin.host() }.to_string();
+            let iv = self.ivars();
+            if iv.media_ok.borrow().contains(&(host.clone(), kind.0)) {
+                decide.call((WKPermissionDecision::Grant,));
+                return;
+            }
+            // A second ask while one is open: refuse the older one.
+            if let Some((_, _, old)) = iv.media_ask.borrow_mut().take() {
+                old.call((WKPermissionDecision::Deny,));
+            }
+            *iv.media_ask.borrow_mut() = Some((host, kind.0, decide.copy()));
+            self.open_bar(Mode::Media);
+        }
     }
 
     // WKNavigationDelegate: WebKit reports page-load progress here and asks what to do
@@ -952,6 +1005,10 @@ impl Browser {
             split: Cell::new(None),
             pending_split: Cell::new(None),
             offer: RefCell::new(None),
+            pending_fill: RefCell::new(None),
+            media_ask: RefCell::new(None),
+            media_ok: RefCell::new(Vec::new()),
+            quiet_until: Cell::new(Instant::now()),
             recording: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
@@ -1352,27 +1409,69 @@ impl Browser {
             self.toast("Couldn't read that password from the Keychain");
             return;
         };
-        let script = format!("{}({}, {})", FILL_JS.trim_end(), home::js_string(user), home::js_string(&password));
-        let browser = self.retain();
-        let user = user.to_string();
         // The page is about to be sent this password; don't offer to save it again.
         *self.ivars().offer.borrow_mut() = None;
-        self.run_js(&view, &script, move |result| {
-            let result = result.and_then(|r| r.downcast::<NSString>().ok()).map(|s| s.to_string());
-            browser.toast(&match result.as_deref() {
-                Some("submitted") => format!("Signing in as {user}"),
-                Some("missing") => "Filled in. Fill the empty field, then press Return".into(),
-                Some("filled") => format!("Filled in as {user}. Press Return to continue"),
-                _ => "No sign-in form found on this page".into(),
-            });
+        self.run_fill(&view, user, &password, true);
+    }
+
+    /// Runs fill.js in Gen Z's own script world (the page can't see or change it). The
+    /// email and password go in as arguments, never pasted into the script's text.
+    fn run_fill(&self, view: &WKWebView, user: &str, password: &str, first: bool) {
+        let iv = self.ivars();
+        iv.quiet_until.set(Instant::now() + Duration::from_secs(30));
+        // If this step loads a new page, WebKit drops the script and never reports back,
+        // so the "fill again on the next page" note is left before the script starts.
+        *iv.pending_fill.borrow_mut() = first.then(|| PendingFill {
+            view: view.retain(),
+            site: passwords::site_of(&host_of(&url_of(view))),
+            user: user.to_string(),
+            password: password.to_string(),
+            until: Instant::now() + Duration::from_secs(20),
         });
+        let body = format!("return await ({})(email, password);", FILL_JS.trim_end());
+        let keys = [NSString::from_str("email"), NSString::from_str("password")];
+        let values = [NSString::from_str(user), NSString::from_str(password)];
+        let arguments = NSDictionary::from_retained_objects(
+            &keys.iter().map(|k| &**k).collect::<Vec<_>>(),
+            &values.into_iter().map(|v| Retained::into_super(Retained::into_super(v))).collect::<Vec<_>>(),
+        );
+        let browser = self.retain();
+        let user = user.to_string();
+        let block = RcBlock::new(move |result: *mut AnyObject, _error: *mut NSError| {
+            // unsafe: WebKit passes null or a valid object.
+            let result = unsafe { Retained::retain(result) }.and_then(|r| r.downcast::<NSString>().ok()).map(|s| s.to_string());
+            browser.fill_done(result.as_deref(), &user);
+        });
+        // unsafe: our own function body, valid arguments, and a block WebKit keeps alive
+        // until it calls it. callAsyncJavaScript waits for the script's promise.
+        unsafe {
+            view.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                &NSString::from_str(&body),
+                Some(&arguments),
+                None,
+                &WKContentWorld::defaultClientWorld(self.mtm()),
+                Some(&block),
+            );
+        }
+    }
+
+    /// What the fill did, when it finished on the same page.
+    fn fill_done(&self, result: Option<&str>, user: &str) {
+        *self.ivars().pending_fill.borrow_mut() = None;
+        match result {
+            Some("submitted") => self.toast(&format!("Signing in as {user}")),
+            Some("missing") => self.toast("Filled in. Fill the empty field, then press Return"),
+            Some("filled") => self.toast(&format!("Filled in as {user}. Press Return to continue")),
+            Some("none") => self.toast("No sign-in form found on this page"),
+            _ => self.toast("Couldn't find the password field. Press ⌘⇧L again on it"),
+        }
     }
 
     /// A page sent a login (from capture.js): offer to save it, unless it's saved already.
     fn password_message(&self, message: &WKScriptMessage) {
         // unsafe: plain property getters on a valid message.
         let (view, frame, body) = unsafe { (message.webView(), message.frameInfo(), message.body()) };
-        let Some(view) = view else { return };
+        let Some(view) = view.filter(|_| Instant::now() >= self.ivars().quiet_until.get()) else { return };
         // unsafe: plain property getters.
         let (main, https, host) = unsafe {
             let origin = frame.securityOrigin();
@@ -1474,6 +1573,17 @@ impl Browser {
     /// A page finished loading: update its tab, history and the saved session.
     fn page_loaded(&self, view: &WKWebView) {
         let iv = self.ivars();
+        // A two-step sign-in reached its next page: fill the password there.
+        let pending = iv.pending_fill.borrow_mut().take();
+        if let Some(p) = pending {
+            let same_site = passwords::site_of(&host_of(&url_of(view))).ends_with(&p.site)
+                || p.site.ends_with(&passwords::site_of(&host_of(&url_of(view))));
+            if std::ptr::eq(&*p.view, view) && Instant::now() < p.until && same_site {
+                self.run_fill(view, &p.user, &p.password, false);
+            } else if Instant::now() < p.until {
+                *iv.pending_fill.borrow_mut() = Some(p); // a different tab loaded: keep waiting
+            }
+        }
         let (url, title) = (url_of(view), title_of(view));
         let mut private = true;
         for tab in iv.tabs.borrow().iter() {
@@ -2678,7 +2788,8 @@ impl Browser {
             Mode::Downloads => (String::new(), "Search downloads", "arrow.down.circle"),
             Mode::Import => (String::new(), "Import bookmarks from", "square.and.arrow.down"),
             Mode::Accounts => (String::new(), "Sign in as", "person.crop.circle"),
-            Mode::SavePassword => (String::new(), "Save this password in your Keychain?", "key"),
+            Mode::SavePassword => (String::new(), "Save this password?", "key"),
+            Mode::Media => (String::new(), "Allow this site to use your camera or microphone?", "video"),
             Mode::SplitPick => (String::new(), "Open here: pick a tab or type an address", "rectangle.split.2x1"),
             Mode::Spaces => (String::new(), "Go to space", "square.stack.3d.up"),
             Mode::Memory => (String::new(), "", "memorychip"),
@@ -2801,8 +2912,22 @@ impl Browser {
                 let list = iv.offer.borrow().as_ref().map_or_else(Vec::new, |(l, _)| {
                     let who = if l.user.is_empty() { String::new() } else { format!(" for {}", l.user) };
                     vec![
-                        Item { lead: String::new(), title: format!("Save password{who} on {}", l.site), trail: "Keychain".into(), pick: Some(Pick::SavePassword(true)) },
+                        Item { lead: String::new(), title: format!("Save password{who} on {}", l.site), trail: "Encrypted".into(), pick: Some(Pick::SavePassword(true)) },
                         Item { lead: String::new(), title: "Not now".into(), trail: "Esc".into(), pick: Some(Pick::SavePassword(false)) },
+                    ]
+                });
+                (list, "")
+            }
+            Mode::Media => {
+                let list = iv.media_ask.borrow().as_ref().map_or_else(Vec::new, |(host, kind, _)| {
+                    let what = match *kind {
+                        0 => "camera",
+                        1 => "microphone",
+                        _ => "camera and microphone",
+                    };
+                    vec![
+                        Item { lead: String::new(), title: format!("Allow {host} to use your {what}"), trail: "Until you quit".into(), pick: Some(Pick::Media(true)) },
+                        Item { lead: String::new(), title: "Don't allow".into(), trail: "Esc".into(), pick: Some(Pick::Media(false)) },
                     ]
                 });
                 (list, "")
@@ -3030,6 +3155,10 @@ impl Browser {
     /// Esc, or after the bar did its job: hide it and give the keys back to the page.
     fn hide_bar(&self) {
         let iv = self.ivars();
+        // Esc on the camera question means no.
+        if let Some((_, _, decide)) = iv.media_ask.borrow_mut().take() {
+            decide.call((WKPermissionDecision::Deny,));
+        }
         iv.bar.setHidden(true);
         self.cancel_split();
         // Cmd+T showed the home page over the current tab; Esc goes back to that tab.
@@ -3088,9 +3217,19 @@ impl Browser {
                 self.hide_bar();
                 if let Some((login, password)) = iv.offer.borrow_mut().take().filter(|_| save) {
                     match passwords::save(&login, &password) {
-                        Ok(()) => self.toast("Password saved in your Keychain. ⌘⇧L fills it next time"),
+                        Ok(()) => self.toast("Password saved. ⌘⇧L fills it next time"),
                         Err(e) => self.toast(&e),
                     }
+                }
+            }
+            Some(Pick::Media(allow)) => {
+                let ask = iv.media_ask.borrow_mut().take();
+                self.hide_bar();
+                if let Some((host, kind, decide)) = ask {
+                    if allow {
+                        iv.media_ok.borrow_mut().push((host, kind));
+                    }
+                    decide.call((if allow { WKPermissionDecision::Grant } else { WKPermissionDecision::Deny },));
                 }
             }
             Some(Pick::Tab(id)) if mode == Mode::Memory && cmd => {

@@ -7,6 +7,7 @@
 //! lifetimes). Each `unsafe` block below says why that one is fine.
 
 mod accounts;
+mod vault;
 mod adblock;
 mod browser;
 mod config;

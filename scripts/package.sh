@@ -8,9 +8,12 @@
 #   version, icon), Contents/MacOS/<program>, Contents/Resources/<icon>.icns.
 # - The program is "universal": one file holding both the Apple Silicon and the Intel
 #   build (joined with `lipo`), so the DMG runs on any Mac.
-# - It is signed "ad hoc" (`codesign -s -`): a signature with no Apple developer identity.
-#   Apple Silicon refuses to run unsigned code at all; ad hoc is enough on this Mac,
-#   but other Macs will warn that the developer can't be verified (see README note).
+# - It is signed with "Gen Z Signing", a self-made certificate kept in its own keychain
+#   at ~/.genz-signing (never in the repo). The Keychain trusts an app by its signature,
+#   and this one stays the same from version to version, so saved passwords keep working
+#   after an update without macOS asking again. It isn't an Apple Developer identity, so
+#   other Macs still warn the first time (see README). Without that keychain (someone
+#   else building), it falls back to an "ad hoc" signature, which Apple Silicon needs.
 # - The DMG is a compressed disk image holding the app and a shortcut to Applications,
 #   so the person you share it with drags one onto the other.
 set -eu
@@ -59,11 +62,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- macOS shows these when a site (a video call) first asks for the camera or microphone. -->
+  <key>NSCameraUsageDescription</key>
+  <string>Websites you allow, such as video calls, can use your camera.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Websites you allow, such as video calls, can use your microphone.</string>
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
+SIGNING="$HOME/.genz-signing"
+if [ -f "$SIGNING/signing.keychain-db" ] && [ -f "$SIGNING/password" ]; then
+  security unlock-keychain -p "$(cat "$SIGNING/password")" "$SIGNING/signing.keychain-db"
+  IDENTITY=$(security find-identity -p codesigning "$SIGNING/signing.keychain-db" | awk '/Gen Z Signing/ {print $2; exit}')
+  codesign --force --deep --keychain "$SIGNING/signing.keychain-db" --sign "$IDENTITY" "$APP"
+else
+  echo "No Gen Z Signing keychain: signing ad hoc"
+  codesign --force --deep --sign - "$APP"
+fi
 
 echo "Making $DIST/$NAME.dmg…"
 STAGE="$DIST/dmg"

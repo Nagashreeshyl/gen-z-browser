@@ -28,3 +28,6 @@ portable-pty = "0.9.0"
 # C bindings to macOS system calls: proc_pid_rusage reads a process's memory.
 # Already compiled in through other crates: no new code.
 libc = "0.2"
+# Encrypts the password file (ChaCha20-Poly1305, the cipher TLS uses). Pure Rust,
+# about 100 KB of code, and only runs while a password is read or saved.
+chacha20poly1305 = "0.10"

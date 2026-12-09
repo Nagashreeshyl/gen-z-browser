@@ -1,9 +1,9 @@
 //! The password manager: website logins saved in the macOS Keychain.
 //!
-//! When you sign in somewhere, Gen Z offers to save the login. It's stored as an
-//! "Internet password" for that site, the same kind of Keychain item Safari used
-//! before iCloud Keychain, so you can see and edit it in the Keychain Access app. ⌘⇧L
-//! fills it in next time. Which sites have logins is listed in
+//! When you sign in somewhere, Gen Z offers to save the login. The password goes into
+//! the encrypted password file (see vault.rs); ⌘⇧L fills it in next time. Versions
+//! before 1.3 kept each one as a Keychain "Internet password": those are read once
+//! more and moved into the file the first time they're used. Which sites have logins is listed in
 //! ~/.config/genz/passwords.tsv (site and username only, never the password).
 //!
 //! Apple's Passwords app shows iCloud Keychain items, which only apps signed with an
@@ -46,21 +46,27 @@ pub fn for_host(host: &str) -> Vec<Login> {
     list().into_iter().filter(|l| host == l.site || host.ends_with(&format!(".{}", l.site))).collect()
 }
 
+fn name(login: &Login) -> String {
+    format!("site\t{}\t{}", login.site, login.user)
+}
+
 pub fn get(login: &Login) -> Option<String> {
+    if let Some(p) = crate::vault::get(&name(login)) {
+        return Some(p);
+    }
+    // Saved by an older version: read it from the Keychain this one last time.
     let bytes = passwords::get_internet_password(
         &login.site, None, &login.user, "", None, SecProtocolType::HTTPS, SecAuthenticationType::HTMLForm,
     )
     .ok()?;
-    String::from_utf8(bytes).ok()
+    let p = String::from_utf8(bytes).ok()?;
+    let _ = crate::vault::set(&name(login), Some(&p));
+    Some(p)
 }
 
 /// Saves (or updates) a login.
 pub fn save(login: &Login, password: &str) -> Result<(), String> {
-    passwords::set_internet_password(
-        &login.site, None, &login.user, "", None, SecProtocolType::HTTPS, SecAuthenticationType::HTMLForm,
-        password.as_bytes(),
-    )
-    .map_err(|e| format!("The Keychain didn't save it: {e}"))?;
+    crate::vault::set(&name(login), Some(password))?;
     let mut all = list();
     if !all.contains(login) {
         all.push(login.clone());
@@ -69,6 +75,8 @@ pub fn save(login: &Login, password: &str) -> Result<(), String> {
 }
 
 pub fn remove(login: &Login) -> Result<(), String> {
+    crate::vault::set(&name(login), None)?;
+    // An older version's Keychain copy, if any (macOS may ask once to delete it).
     let _ = passwords::delete_internet_password(
         &login.site, None, &login.user, "", None, SecProtocolType::HTTPS, SecAuthenticationType::HTMLForm,
     );

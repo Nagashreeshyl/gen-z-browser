@@ -7,6 +7,14 @@
 // Runs on YouTube only, in Gen Z's own script world.
 (() => {
   if (!/(^|\.)youtube\.com$/.test(location.hostname)) return;
+  // The ad blocker hides the ad itself, but the home grid's cell around it stayed as
+  // an empty black box. :has() hides the whole cell (and shelf) that holds an ad.
+  const style = document.createElement("style");
+  style.textContent =
+    "ytd-rich-item-renderer:has(ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer)," +
+    "ytd-rich-section-renderer:has(ytd-ad-slot-renderer, ytd-statement-banner-renderer)," +
+    "ytd-reel-video-renderer:has(ytd-ad-slot-renderer){display:none!important}";
+  (document.head || document.documentElement).append(style);
   let cover = null;
   let skipping = false;
 
