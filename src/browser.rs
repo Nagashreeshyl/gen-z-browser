@@ -156,7 +156,9 @@ const TERM_HOST: &str = "terminal.genz.local";
 /// default store, so the logins you had before spaces existed stay in it. The third is
 /// the space's accent (red, green, blue), shown as a thin line at the top and on the
 /// bar's icon; Personal has none, so it stays black and white.
-const SPACES: [(&str, &str, Option<(f64, f64, f64)>); 3] = [
+/// A colour as red, green and blue, each 0 to 1.
+type Rgb = (f64, f64, f64);
+const SPACES: [(&str, &str, Option<Rgb>); 3] = [
     ("Personal", "", None),
     ("Work", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A01", Some((0.39, 0.62, 1.0))),
     ("Dev", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A02", Some((0.36, 0.82, 0.53))),
