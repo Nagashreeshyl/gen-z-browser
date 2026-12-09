@@ -518,6 +518,22 @@ define_class!(
             self.new_terminal();
         }
 
+        /// WebKit asks for the key that protects encryption keys sites store (WhatsApp
+        /// Web keeps its keys this way). These two methods aren't in Apple's public
+        /// headers (WKUIDelegatePrivate); WebKit only calls them if they exist, and without
+        /// them it reads its own Keychain item, which asked again after every update.
+        #[unsafe(method(_webCryptoMasterKeyForWebView:))]
+        fn web_crypto_key(&self, _view: &WKWebView) -> *mut NSData {
+            crate::vault::web_crypto_key()
+                .map_or(std::ptr::null_mut(), |k| Retained::autorelease_return(NSData::with_bytes(&k)))
+        }
+
+        #[unsafe(method(_webCryptoMasterKeyForWebView:completionHandler:))]
+        fn web_crypto_key_async(&self, _view: &WKWebView, done: &block2::DynBlock<dyn Fn(*mut NSData)>) {
+            let data = crate::vault::web_crypto_key().map(|k| NSData::with_bytes(&k));
+            done.call((data.as_ref().map_or(std::ptr::null_mut(), |d| Retained::as_ptr(d).cast_mut()),));
+        }
+
         /// Sent from a terminal's reading thread (through performSelectorOnMainThread)
         /// when its shell printed something.
         #[unsafe(method(terminalOutput:))]

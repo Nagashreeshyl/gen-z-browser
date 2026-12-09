@@ -103,6 +103,56 @@ pub fn set(name: &str, password: Option<&str>) -> Result<(), String> {
     store(&map)
 }
 
+/// The key WebKit uses to protect encryption keys that sites store (WhatsApp Web does).
+/// WebKit would keep it in the Keychain itself and ask for it after every update, and
+/// again on each read if you click Allow rather than Always Allow. Gen Z hands it over
+/// from this file instead (see `web_crypto_key` in browser.rs). The first time, the key
+/// WebKit already made is copied over, so sites stay signed in.
+pub fn web_crypto_key() -> Option<Vec<u8>> {
+    static WEB_KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(k) = WEB_KEY.get() {
+        return Some(k.clone());
+    }
+    const NAME: &str = "webcrypto";
+    let key = match get(NAME).and_then(|hex| unhex(&hex)) {
+        Some(k) => k,
+        None => {
+            let k = old_web_crypto_key().map_or_else(|| random::<16>().map(|r| r.to_vec()), Ok).ok()?;
+            set(NAME, Some(&k.iter().map(|b| format!("{b:02x}")).collect::<String>())).ok()?;
+            k
+        }
+    };
+    Some(WEB_KEY.get_or_init(|| key).clone())
+}
+
+/// The master key WebKit saved before Gen Z 1.3 ("Gen Z WebCrypto Master Key"),
+/// stored as base64 text. macOS may ask one last time to read it.
+fn old_web_crypto_key() -> Option<Vec<u8>> {
+    // Tests never read the real Keychain.
+    if std::env::var_os("GENZ_TEST_KEY").is_some() {
+        return None;
+    }
+    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
+    let found = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .account("com.apple.WebKit.WebCrypto.master+local.genz.browser")
+        .load_data(true)
+        .search()
+        .ok()?;
+    let Some(SearchResult::Data(data)) = found.into_iter().next() else { return None };
+    let text = String::from_utf8(data).ok()?;
+    let ns = objc2_foundation::NSData::initWithBase64EncodedString_options(
+        <objc2_foundation::NSData as objc2::AnyThread>::alloc(),
+        &objc2_foundation::NSString::from_str(text.trim()),
+        objc2_foundation::NSDataBase64DecodingOptions(0),
+    )?;
+    Some(ns.to_vec())
+}
+
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +177,7 @@ mod tests {
         bytes[last] ^= 1;
         std::fs::write(file(), bytes).unwrap();
         assert!(load().is_err());
+        assert_eq!(unhex("00ff10"), Some(vec![0, 255, 16]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
