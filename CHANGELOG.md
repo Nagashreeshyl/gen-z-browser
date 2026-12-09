@@ -2,6 +2,12 @@
 
 Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases), each with its own `Gen-Z.dmg`.
 
+## v1.3.1 (9 December 2026)
+
+- **Import passwords** from Safari or Apple's Passwords app (File → Export All Passwords, or Safari's File → Export → Browsing Data with Passwords ticked) and from Google Password Manager (passwords.google.com → Settings → Export passwords). Settings → Passwords → Import passwords. Delete the exported file afterwards: it isn't encrypted.
+- **Bookmark import from Chrome, Edge and Brave works again.** macOS protects other browsers' folders, so Gen Z now opens their bookmarks file in an Open window, already selected: click Open.
+- Browsers that are no longer installed don't show an import button.
+
 ## v1.3.0 (9 December 2026)
 
 - **Make your own spaces.** ⌘⇧S, type a new name and pick "Create space". Each new space gets its own tabs, its own logins and its own colour. ⌘⌫ twice deletes one.

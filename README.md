@@ -17,7 +17,7 @@
 
 [![Download Gen Z for macOS](https://img.shields.io/badge/Download-Gen%20Z%20for%20macOS-black?style=for-the-badge&logo=apple)](https://github.com/Nagashreeshyl/gen-z-browser/releases/latest/download/Gen-Z.dmg)
 
-<sub>Version 1.3.0 · Universal (Apple silicon and Intel) · About 2 MB</sub>
+<sub>Version 1.3.1 · Universal (Apple silicon and Intel) · About 2 MB</sub>
 
 </div>
 
@@ -76,7 +76,7 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 - **Terminal tabs.** Your own shell in a tab, beside your web pages: ⌃` or `/t`. It keeps running while you're elsewhere.
 - **Your home is a video.** Copy a YouTube link, a video file or a wallpaper page, then press ⌘V on the home page.
 - **Search as you type** with Google suggestions, plus your own tabs, bookmarks and history. Slash commands search sites directly: `/yt lofi`, `/gh rust`, `/ch question`.
-- **Passwords, encrypted.** Sign in once and Gen Z offers to save the password; ⌘⇧L fills it next time, even on two-step sign-ins. Add the emails you sign up with, and one key fills a whole sign-up form.
+- **Passwords, encrypted.** Sign in once and Gen Z offers to save the password; ⌘⇧L fills it next time, even on two-step sign-ins. Bring yours over from Safari or Google in Settings → Passwords. Add the emails you sign up with, and one key fills a whole sign-up form.
 - **Fewer ads.** Known ad and tracker sites are blocked, YouTube video ads are skipped, and sponsored boxes are hidden.
 - **Private tabs** keep no history or cookies, and lock behind Touch ID when you switch away.
 - **Bring your bookmarks** from Chrome, Brave, Edge, Arc, Vivaldi, Firefox, Safari (its exported .zip) or any exported file.
@@ -90,7 +90,8 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 
 | Version | Released | Download |
 | --- | --- | --- |
-| **1.3.0** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.0/Gen-Z.dmg) |
+| **1.3.1** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.1/Gen-Z.dmg) |
+| 1.3.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.0/Gen-Z.dmg) |
 | 1.2.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.2.0/Gen-Z.dmg) |
 | 1.1.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.1.0/Gen-Z.dmg) |
 | 1.0.1 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.0.1/Gen-Z.dmg) |
