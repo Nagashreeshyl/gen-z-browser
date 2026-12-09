@@ -1,0 +1,16 @@
+[package]
+name = "genz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Rust ↔ Objective-C bridge: sending messages, defining classes, reference counting.
+objc2 = "0.6.5"
+# Typed bindings to Apple frameworks. They only wrap code macOS already ships, so they
+# add compile time but almost nothing to memory.
+objc2-foundation = "0.3.2"  # NSString, NSURL, NSURLRequest
+objc2-app-kit = "0.3.2"     # NSApplication, NSWindow, NSMenu, NSScreen
+objc2-web-kit = "0.3.2"     # WKWebView (the system WebKit, the engine Safari uses)
+# Reads config.toml into a Rust struct. Runs once at startup, so memory cost is tiny.
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"

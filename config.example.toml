@@ -1,0 +1,2 @@
+# Copy to ~/.config/genz/config.toml. Every key is optional.
+home_url = "https://duckduckgo.com"
