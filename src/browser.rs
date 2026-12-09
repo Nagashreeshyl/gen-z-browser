@@ -106,8 +106,10 @@ enum Pick {
     SavePassword(bool),
     /// Let the asking site use the camera/microphone (true) or not.
     Media(bool),
-    /// An index into `SPACES`.
+    /// An index into the spaces list.
     Space(usize),
+    /// The space picker's "Create space" row.
+    NewSpace(String),
     /// The memory popup's first row: put every background tab to sleep.
     SleepAll,
 }
@@ -155,19 +157,6 @@ const FIT_JS: &str = include_str!("term/addon-fit.js");
 /// into a shell.
 const TERM_HOST: &str = "terminal.genz.local";
 
-/// The spaces, in Ctrl+1, Ctrl+2, Ctrl+3 order. Each has its own tabs and its own
-/// cookies and logins, so you can be signed in to two accounts of one site at once.
-/// The second value names the space's cookie store on disk; the first space uses the
-/// default store, so the logins you had before spaces existed stay in it. The third is
-/// the space's accent (red, green, blue), shown as a thin line at the top and on the
-/// bar's icon; Personal has none, so it stays black and white.
-/// A colour as red, green and blue, each 0 to 1.
-type Rgb = (f64, f64, f64);
-const SPACES: [(&str, &str, Option<Rgb>); 3] = [
-    ("Personal", "", None),
-    ("Work", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A01", Some((0.39, 0.62, 1.0))),
-    ("Dev", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A02", Some((0.36, 0.82, 0.53))),
-];
 
 /// A space that isn't in front. Its tabs have no web views, so they use no memory;
 /// the tab you were on reloads when you come back, the others when you open them.
@@ -298,13 +287,20 @@ pub struct Ivars {
     /// The base configuration: it holds the scripts, ad blocking and message handlers
     /// every normal tab gets. Tabs themselves use their space's copy of it.
     web_config: Retained<WKWebViewConfiguration>,
-    /// Which space is in front: an index into `SPACES`.
+    /// The spaces (see spaces.rs), in Ctrl+1, Ctrl+2, Ctrl+3 order.
+    spaces: RefCell<Vec<crate::spaces::Space>>,
+    /// Which space is in front: an index into `spaces`.
     space: Cell<usize>,
     /// Each space's tabs while it isn't in front (the one in front has an empty entry;
     /// its tabs are in `tabs`, `mru` and `current`).
     away: RefCell<Vec<Away>>,
     /// Each space's configuration: a copy of `web_config` with the space's cookie store.
-    space_configs: Vec<Retained<WKWebViewConfiguration>>,
+    space_configs: RefCell<Vec<Retained<WKWebViewConfiguration>>>,
+    /// The bottom-right label with the space's name; clicking it opens the space picker.
+    space_badge: Retained<NSVisualEffectView>,
+    space_badge_text: Retained<NSTextField>,
+    /// A space whose ⌘⌫ was pressed once: the second press deletes it.
+    delete_space: Cell<Option<usize>>,
     /// Terminal tabs' configuration. Only it has the `genzTerm` message handler, which
     /// types into a shell, so no web page can ever reach that handler.
     term_config: Retained<WKWebViewConfiguration>,
@@ -653,6 +649,13 @@ define_class!(
                     self.refresh_list(false);
                 }
                 true
+            } else if mode == Mode::Spaces && command == sel!(deleteToBeginningOfLine:) {
+                let iv = self.ivars();
+                let pick = iv.selected.get().and_then(|i| iv.items.borrow().get(i)?.pick.clone());
+                if let Some(Pick::Space(i)) = pick {
+                    self.delete_space(i);
+                }
+                true
             } else if mode == Mode::Bookmarks && command == sel!(deleteToBeginningOfLine:) {
                 self.delete_selected_bookmark();
                 true
@@ -987,6 +990,15 @@ impl Browser {
             root.addSubview(&line);
             line
         };
+        // The space badge: a small glass pill in the bottom-right corner.
+        let space_badge = glass_view(mtm, 12.0);
+        space_badge.setAppearance(dark().as_deref());
+        space_badge.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        let space_badge_text = label(mtm, 12.0, true, &secondary());
+        space_badge_text.setAlignment(NSTextAlignment::Center);
+        space_badge.addSubview(&space_badge_text);
+        root.addSubview(&space_badge);
+        let all_spaces = crate::spaces::load();
         let base = make_config(mtm, false);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             window: window.retain(),
@@ -1028,10 +1040,14 @@ impl Browser {
             recording: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
-            space_configs: SPACES.iter().map(|(_, id, _)| space_config(&base, id)).collect(),
+            space_configs: RefCell::new(all_spaces.iter().map(|sp| space_config(&base, &sp.store)).collect()),
             web_config: base,
             space: Cell::new(0),
-            away: RefCell::new(SPACES.iter().map(|_| Away::default()).collect()),
+            away: RefCell::new(all_spaces.iter().map(|_| Away::default()).collect()),
+            spaces: RefCell::new(all_spaces),
+            space_badge,
+            space_badge_text,
+            delete_space: Cell::new(None),
             // GENZ_IDLE_SECONDS shortens the idle time, only so tests don't wait 5 minutes.
             idle_limit: Cell::new(
                 std::env::var("GENZ_IDLE_SECONDS")
@@ -1163,6 +1179,14 @@ impl Browser {
                 // Option-only shortcuts (Option+arrows for split screen). Web pages would
                 // take these keys before the menu sees them, so they're caught here.
                 browser.run_action(i);
+                std::ptr::null_mut()
+            } else if e.r#type() == NSEventType::LeftMouseDown && {
+                let p = iv.root.convertPoint_fromView(e.locationInWindow(), None);
+                let f = iv.space_badge.frame();
+                !iv.space_badge.isHidden() && p.x >= f.origin.x && p.x <= f.origin.x + f.size.width && p.y >= f.origin.y && p.y <= f.origin.y + f.size.height
+            } {
+                // The space badge: open the space picker (the page doesn't get this click).
+                browser.open_bar(Mode::Spaces);
                 std::ptr::null_mut()
             } else if e.r#type() == NSEventType::LeftMouseDown {
                 // A click outside the bar closes it (the click still reaches the page).
@@ -1642,14 +1666,15 @@ impl Browser {
         let entries: Vec<Entry> =
             saved.iter().map(|t| Entry { url: t.url.borrow().clone(), title: t.title.borrow().clone() }).collect();
         let pinned = saved.iter().take_while(|t| t.pinned.get()).count();
-        store::save_session(iv.space.get(), &entries, current, pinned);
+        store::save_session(iv.spaces.borrow()[iv.space.get()].num, &entries, current, pinned);
     }
 
     /// Brings back every space's tabs, unloaded: each loads when you open it.
     fn restore_session(&self) {
         let iv = self.ivars();
-        for space in 0..SPACES.len() {
-            let (entries, current, pinned) = store::load_session(space);
+        let nums: Vec<usize> = iv.spaces.borrow().iter().map(|sp| sp.num).collect();
+        for (space, num) in nums.iter().enumerate() {
+            let (entries, current, pinned) = store::load_session(*num);
             let ids: Vec<TabId> = entries.into_iter().map(|e| self.push_tab(None, e, false)).collect();
             for tab in iv.tabs.borrow().iter().take(pinned) {
                 tab.pinned.set(true);
@@ -1666,7 +1691,8 @@ impl Browser {
             }
             iv.away.borrow_mut()[space] = self.take_space();
         }
-        let space = store::load_space().min(SPACES.len() - 1);
+        let last = store::load_space();
+        let space = nums.iter().position(|&n| n == last).unwrap_or(0);
         iv.space.set(space);
         let back = std::mem::take(&mut iv.away.borrow_mut()[space]);
         self.put_space(back);
@@ -1676,12 +1702,21 @@ impl Browser {
     /// The space's accent: a thin line at the top of the window and the bar's icon.
     fn show_space_colour(&self) {
         let iv = self.ivars();
-        let accent = SPACES[iv.space.get()].2.map(|(r, g, b)| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
+        let space = iv.spaces.borrow()[iv.space.get()].clone();
+        let accent = space.color.map(|(r, g, b)| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
         iv.space_line.setHidden(accent.is_none());
         if let (Some(color), Some(layer)) = (accent.as_ref(), iv.space_line.layer()) {
             layer.setBackgroundColor(Some(&color.CGColor()));
         }
-        iv.icon.setContentTintColor(Some(&accent.unwrap_or_else(secondary)));
+        let tint = accent.unwrap_or_else(secondary);
+        iv.icon.setContentTintColor(Some(&tint));
+        // The badge: the space's name in its colour, sized to fit, 16 pt from the corner.
+        iv.space_badge_text.setStringValue(&NSString::from_str(&space.name));
+        iv.space_badge_text.setTextColor(Some(&tint));
+        let width = (iv.space_badge_text.fittingSize().width + 24.0).round();
+        let area = iv.root.bounds().size;
+        iv.space_badge.setFrame(NSRect::new(NSPoint::new(area.width - width - 16.0, 16.0), NSSize::new(width, 24.0)));
+        iv.space_badge_text.setFrame(NSRect::new(NSPoint::new(0.0, 4.0), NSSize::new(width, 16.0)));
     }
 
     /// ⌘; (or ⌘⌥; to copy): letter labels on every link on screen.
@@ -1882,10 +1917,11 @@ impl Browser {
         let iv = self.ivars();
         let visible = self.visible_ids();
         let mut rows: Vec<(u64, Item)> = Vec::new();
+        let names: Vec<String> = iv.spaces.borrow().iter().map(|sp| sp.name.clone()).collect();
         let mut add = |tab: &Tab, space: usize| {
             let bytes = self.tab_memory(tab);
             let (title, url) = tab_text(tab);
-            let words = format!("{title} {url} {}", SPACES[space].0).to_lowercase();
+            let words = format!("{title} {url} {}", names[space]).to_lowercase();
             if !query.split_whitespace().all(|w| words.contains(&w.to_lowercase())) {
                 return;
             }
@@ -1901,7 +1937,7 @@ impl Browser {
             rows.push((bytes, Item {
                 lead: String::new(),
                 title,
-                trail: format!("{size}, {state}, {}", SPACES[space].0),
+                trail: format!("{size}, {state}, {}", names[space]),
                 pick: Some(Pick::Tab(tab.id)),
             }));
         };
@@ -1932,7 +1968,8 @@ impl Browser {
     fn new_terminal(&self) {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
         let projects = home.join("projects");
-        let folder = if SPACES[self.ivars().space.get()].0 == "Dev" && projects.is_dir() { projects } else { home };
+        let dev = self.space_name() == "Dev";
+        let folder = if dev && projects.is_dir() { projects } else { home };
         self.hide_bar();
         let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
         let entry = Entry { url: terminal::address(&folder), title: format!("Terminal in {name}") };
@@ -2046,7 +2083,7 @@ impl Browser {
     /// The configuration for a new normal tab in the space in front.
     fn config(&self) -> Retained<WKWebViewConfiguration> {
         let iv = self.ivars();
-        iv.space_configs[iv.space.get()].clone()
+        iv.space_configs.borrow()[iv.space.get()].clone()
     }
 
     /// Takes the front space's tabs out, leaving it empty.
@@ -2070,8 +2107,8 @@ impl Browser {
         let from = iv.space.get();
         self.hide_bar();
         self.close_panel();
-        if to == from || to >= SPACES.len() {
-            self.toast(&format!("You're in {}", SPACES[from].0));
+        if to == from || to >= iv.spaces.borrow().len() {
+            self.toast(&format!("You're in {}", self.space_name()));
             return;
         }
         iv.split.set(None);
@@ -2090,30 +2127,97 @@ impl Browser {
         let arriving = std::mem::take(&mut iv.away.borrow_mut()[to]);
         iv.away.borrow_mut()[from] = leaving;
         iv.space.set(to);
-        store::save_space(to);
+        store::save_space(iv.spaces.borrow()[to].num);
         self.put_space(arriving);
         self.show_space_colour();
         match iv.current.get() {
             Some(id) => self.show(id),
             None => self.show_home(),
         }
-        self.toast(SPACES[to].0);
+        self.toast(&self.space_name());
     }
 
-    /// The space picker's rows: each space, with how many tabs it has.
+    fn space_name(&self) -> String {
+        let iv = self.ivars();
+        iv.spaces.borrow()[iv.space.get()].name.clone()
+    }
+
+    /// Makes a space called `name` and goes to it.
+    fn create_space(&self, name: &str) {
+        let iv = self.ivars();
+        let store_id = NSUUID::new().UUIDString().to_string();
+        let space = crate::spaces::create(&iv.spaces.borrow(), name, store_id);
+        let mut all = iv.spaces.borrow().clone();
+        all.push(space.clone());
+        if let Err(e) = crate::spaces::save(&all) {
+            self.toast(&e);
+            return;
+        }
+        *iv.spaces.borrow_mut() = all;
+        iv.space_configs.borrow_mut().push(space_config(&iv.web_config, &space.store));
+        iv.away.borrow_mut().push(Away::default());
+        self.switch_space(iv.spaces.borrow().len() - 1);
+    }
+
+    /// ⌘⌫ in the space picker, pressed twice: deletes a space with its tabs, cookies
+    /// and logins. Personal and the space you're in can't be deleted.
+    fn delete_space(&self, i: usize) {
+        let iv = self.ivars();
+        let name = iv.spaces.borrow()[i].name.clone();
+        if i == 0 || i == iv.space.get() {
+            self.toast(if i == 0 { "Personal can't be deleted" } else { "Go to another space first, then delete this one" });
+            return;
+        }
+        if iv.delete_space.get() != Some(i) {
+            iv.delete_space.set(Some(i));
+            self.toast(&format!("Press ⌘⌫ again to delete {name} with its tabs and logins"));
+            return;
+        }
+        iv.delete_space.set(None);
+        let mut all = iv.spaces.borrow().clone();
+        let gone = all.remove(i);
+        if let Err(e) = crate::spaces::save(&all) {
+            self.toast(&e);
+            return;
+        }
+        *iv.spaces.borrow_mut() = all;
+        iv.space_configs.borrow_mut().remove(i);
+        drop(iv.away.borrow_mut().remove(i)); // its tabs (and any terminals) close
+        if iv.space.get() > i {
+            iv.space.set(iv.space.get() - 1);
+        }
+        store::delete_session(gone.num);
+        // The space's cookie store on disk. removeDataStoreForIdentifier needs macOS 14,
+        // like the stores themselves.
+        if let Some(uuid) = NSUUID::from_string(&NSString::from_str(&gone.store)) {
+            if WKWebsiteDataStore::class().class_method(sel!(removeDataStoreForIdentifier:completionHandler:)).is_some() {
+                // unsafe: a class method with a valid UUID and a block WebKit keeps until done.
+                unsafe {
+                    WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&uuid, &RcBlock::new(|_err: *mut NSError| {}), self.mtm());
+                }
+            }
+        }
+        self.toast(&format!("Deleted {name}"));
+        self.refresh_list(false);
+    }
+
+    /// The space picker's rows: each space, with how many tabs it has, then "Create
+    /// space" when what's typed isn't the name of one.
     fn space_list(&self, query: &str) -> Vec<Item> {
         let iv = self.ivars();
         let away = iv.away.borrow();
-        let query = query.trim().to_lowercase();
-        SPACES
+        let typed = query.trim();
+        let query = typed.to_lowercase();
+        let spaces = iv.spaces.borrow();
+        let mut list: Vec<Item> = spaces
             .iter()
             .enumerate()
-            .filter(|(_, (name, _, _))| name.to_lowercase().contains(&query))
-            .map(|(i, (name, _, _))| {
+            .filter(|(_, sp)| sp.name.to_lowercase().contains(&query))
+            .map(|(i, sp)| {
                 let count = if i == iv.space.get() { iv.tabs.borrow().len() } else { away[i].tabs.len() };
                 Item {
-                    lead: (i + 1).to_string(),
-                    title: if i == iv.space.get() { format!("{name} (open now)") } else { name.to_string() },
+                    lead: if i < 3 { format!("⌃{}", i + 1) } else { String::new() },
+                    title: if i == iv.space.get() { format!("{} (open now)", sp.name) } else { sp.name.clone() },
                     trail: match count {
                         1 => "1 tab".into(),
                         n => format!("{n} tabs"),
@@ -2121,7 +2225,16 @@ impl Browser {
                     pick: Some(Pick::Space(i)),
                 }
             })
-            .collect()
+            .collect();
+        if !typed.is_empty() && !spaces.iter().any(|sp| sp.name.to_lowercase() == query) {
+            list.push(Item {
+                lead: String::new(),
+                title: format!("Create space “{typed}”"),
+                trail: "own tabs and logins".into(),
+                pick: Some(Pick::NewSpace(typed.to_string())),
+            });
+        }
+        list
     }
 
     // ---------- private tabs ----------
@@ -2588,7 +2701,7 @@ impl Browser {
                 // unsafe: plain calls with valid arguments; the empty block runs when done.
                 unsafe {
                     let types = WKWebsiteDataStore::allWebsiteDataTypes(self.mtm());
-                    for config in &iv.space_configs {
+                    for config in iv.space_configs.borrow().iter() {
                         config.websiteDataStore().removeDataOfTypes_modifiedSince_completionHandler(
                             &types,
                             &objc2_foundation::NSDate::distantPast(),
@@ -2821,11 +2934,11 @@ impl Browser {
             Mode::SavePassword => (String::new(), "Save this password?", "key"),
             Mode::Media => (String::new(), "Allow this site to use your camera or microphone?", "video"),
             Mode::SplitPick => (String::new(), "Open here: pick a tab or type an address", "rectangle.split.2x1"),
-            Mode::Spaces => (String::new(), "Go to space", "square.stack.3d.up"),
+            Mode::Spaces => (String::new(), "Go to a space, or type a new name to create one", "square.stack.3d.up"),
             Mode::Memory => (String::new(), "", "memorychip"),
         };
         let placeholder = if mode == Mode::NewTab && iv.space.get() != 0 {
-            format!("{} space: search, enter address, or type /", SPACES[iv.space.get()].0)
+            format!("{} space: search, enter address, or type /", self.space_name())
         } else if mode == Mode::Memory {
             format!("Gen Z uses {}. Return sleeps, ⌘Return opens, ⌘⌫ closes", memory::format(self.total_memory()))
         } else {
@@ -3282,6 +3395,7 @@ impl Browser {
                 });
             }
             Some(Pick::Space(i)) => self.switch_space(i),
+            Some(Pick::NewSpace(name)) => self.create_space(&name),
             Some(Pick::Action(i)) => {
                 self.hide_bar();
                 self.run_action(i);
@@ -3307,9 +3421,10 @@ impl Browser {
             None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim() == "/t" => self.new_terminal(),
             None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim_start().starts_with("/s ") => {
                 let name = text.trim_start()[3..].trim().to_lowercase();
-                match SPACES.iter().position(|(n, _, _)| n.to_lowercase().starts_with(&name)) {
+                let found = iv.spaces.borrow().iter().position(|sp| sp.name.to_lowercase().starts_with(&name));
+                match found {
                     Some(i) if !name.is_empty() => self.switch_space(i),
-                    _ => self.toast("No space has that name: try Personal, Work or Dev"),
+                    _ => self.toast("No space has that name. ⌘⇧S, type a name, then Create"),
                 }
             }
             None if matches!(mode, Mode::NewTab | Mode::NewPrivate | Mode::EditUrl) => {

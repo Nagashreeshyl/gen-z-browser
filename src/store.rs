@@ -182,7 +182,12 @@ fn header(line: &str) -> (usize, usize) {
     (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
 }
 
-/// The space that was in front when Gen Z last quit.
+/// A deleted space's saved tabs.
+pub fn delete_session(space: usize) {
+    let _ = std::fs::remove_file(session_file(space));
+}
+
+/// The number (see spaces.rs) of the space that was in front when Gen Z last quit.
 pub fn load_space() -> usize {
     std::fs::read_to_string(dir().join("space")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
