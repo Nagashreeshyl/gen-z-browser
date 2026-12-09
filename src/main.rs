@@ -9,7 +9,11 @@
 mod browser;
 mod config;
 mod home;
+mod hotkey;
+mod import;
 mod input;
+mod keys;
+mod store;
 mod tabs;
 mod zoom;
 
@@ -18,7 +22,8 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
-    NSBackingStoreType, NSMenu, NSMenuItem, NSResponder, NSScreen, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder, NSScreen, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSString};
 
@@ -82,6 +87,11 @@ fn main() {
     // `browser` must outlive app.run(), which never returns, so it lives for the whole app.
     let browser = browser::Browser::new(&window, &cfg);
     app.setMainMenu(Some(&main_menu(mtm, &browser)));
+    // The global hotkey: `[keys] global = "…"` in config.toml, or the default.
+    let global = cfg.keys.get("global").map_or(keys::GLOBAL_DEFAULT, String::as_str);
+    if !hotkey::register(&browser, keys::Shortcut::parse(global).as_ref()) {
+        eprintln!("genz: the global hotkey {global} is taken by another app or not supported");
+    }
     // Kept in a variable so the monitor stays installed while the app runs.
     let _key_monitor = browser::Browser::install_key_monitor(&browser);
 
@@ -97,76 +107,72 @@ fn main() {
 }
 
 /// The menu bar is hidden, but its key equivalents still work, so menu items are how
-/// shortcuts reach the app for now. Milestone 8 replaces this with the real shortcut layer.
-/// Items with a target call that object (our Browser). Items without one go to whatever
-/// view has keyboard focus: that's how Cmd+C reaches the page or the command bar.
-fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMenu> {
+/// shortcuts reach the app. The menu is built from the action table in keys.rs, with
+/// each action's shortcut as set in config.toml. Items with a target call that object
+/// (our Browser). Items without one go to whatever has keyboard focus: that's how Cmd+C
+/// reaches the page or the command bar, and how Quit and Hide reach the app.
+pub fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMenu> {
     let bar = NSMenu::new(mtm);
-    let submenu = |title: &str, target: Option<&AnyObject>, items: &[(&str, Sel, &str)]| {
+    let add_menu = |title: &str, items: Vec<Retained<NSMenuItem>>| {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
-        for (name, action, key) in items {
-            // unsafe: `action` is a selector (a method name) that AppKit will send when the
-            // key is pressed. Rust can't check it exists. Each one is either a standard
-            // responder action (terminate:, copy:…) or one Browser defines.
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str(name),
-                    Some(*action),
-                    &NSString::from_str(key), // lowercase = Cmd+key, uppercase = Cmd+Shift+key
-                )
-            };
-            // unsafe: menu targets are weak references; Browser lives as long as the app.
-            unsafe { item.setTarget(target) };
-            // A menu item's tag is a spare number we can read back in the action:
-            // Cmd+1…9 all call selectTab:, which reads the digit from the tag.
-            if let Ok(n) = key.parse::<isize>() {
-                item.setTag(n);
-            }
-            menu.addItem(&item);
+        for item in &items {
+            menu.addItem(item);
         }
         let holder = NSMenuItem::new(mtm);
         holder.setSubmenu(Some(&menu));
         bar.addItem(&holder);
     };
-    submenu("Gen Z", None, &[("Quit", sel!(terminate:), "q")]);
-    submenu(
-        "Edit",
-        None,
-        &[
-            ("Undo", sel!(undo:), "z"),
-            ("Redo", sel!(redo:), "Z"),
-            ("Cut", sel!(cut:), "x"),
-            ("Copy", sel!(copy:), "c"),
-            ("Paste", sel!(paste:), "v"),
-            ("Select All", sel!(selectAll:), "a"),
-        ],
-    );
-    submenu(
-        "Browse",
-        Some(browser),
-        &[
-            ("New Tab", sel!(newTab:), "t"),
-            ("Edit Address", sel!(editURL:), "l"),
-            ("Close Tab", sel!(closeTab:), "w"),
-            ("Back", sel!(back:), "["),
-            ("Forward", sel!(forward:), "]"),
-            ("Reload", sel!(reloadPage:), "r"),
-            ("Find in Page", sel!(findInPage:), "f"),
-            ("Switch Tab", sel!(switchTab:), "e"),
-            ("Zoom In", sel!(zoomIn:), "="),
-            ("Zoom Out", sel!(zoomOut:), "-"),
-            ("Actual Size", sel!(zoomReset:), "0"),
-            ("Tab 1", sel!(selectTab:), "1"),
-            ("Tab 2", sel!(selectTab:), "2"),
-            ("Tab 3", sel!(selectTab:), "3"),
-            ("Tab 4", sel!(selectTab:), "4"),
-            ("Tab 5", sel!(selectTab:), "5"),
-            ("Tab 6", sel!(selectTab:), "6"),
-            ("Tab 7", sel!(selectTab:), "7"),
-            ("Tab 8", sel!(selectTab:), "8"),
-            ("Tab 9", sel!(selectTab:), "9"),
-        ],
-    );
+    let item = |name: &str, action: Sel, key: &str, mods: NSEventModifierFlags, target: Option<&AnyObject>| {
+        // unsafe: `action` is a selector (a method name) AppKit sends when the key is
+        // pressed. Rust can't check it exists: each one is a standard responder action
+        // (copy:, terminate:…) or one Browser defines.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(name),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        item.setKeyEquivalentModifierMask(mods);
+        // unsafe: menu targets are weak references; Browser lives as long as the app.
+        unsafe { item.setTarget(target) };
+        item
+    };
+    let cmd = NSEventModifierFlags::Command;
+    let edit = [
+        ("Undo", sel!(undo:), "z", cmd),
+        ("Redo", sel!(redo:), "z", cmd | NSEventModifierFlags::Shift),
+        ("Cut", sel!(cut:), "x", cmd),
+        ("Copy", sel!(copy:), "c", cmd),
+        ("Paste", sel!(paste:), "v", cmd),
+        ("Select All", sel!(selectAll:), "a", cmd),
+    ];
+    add_menu("Edit", edit.iter().map(|(n, a, k, m)| item(n, *a, k, *m, None)).collect());
+
+    let mut actions = Vec::new();
+    for action in keys::ACTIONS {
+        let Some(keys) = browser.shortcut(action.id) else { continue };
+        let mut mods = NSEventModifierFlags::empty();
+        for (on, flag) in [
+            (keys.cmd, NSEventModifierFlags::Command),
+            (keys.shift, NSEventModifierFlags::Shift),
+            (keys.alt, NSEventModifierFlags::Option),
+            (keys.ctrl, NSEventModifierFlags::Control),
+        ] {
+            if on {
+                mods |= flag;
+            }
+        }
+        let target: Option<&AnyObject> = if browser::app_action(action.selector) { None } else { Some(browser) };
+        let entry = item(action.title, browser::selector(action.selector), &keys.key, mods, target);
+        // A menu item's tag is a spare number read back in the action: Cmd+1…9 all
+        // call selectTab:, which reads the tab number from the tag.
+        if let Some(n) = action.id.strip_prefix("tab_").and_then(|n| n.parse().ok()) {
+            entry.setTag(n);
+        }
+        actions.push(entry);
+    }
+    add_menu("Gen Z", actions);
     bar
 }

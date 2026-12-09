@@ -15,6 +15,9 @@ pub struct Config {
     /// Zoom for sites you haven't zoomed yet (1.0 = 100%). Cmd+= / Cmd+- remember a
     /// zoom per site on top of this.
     pub default_zoom: f64,
+    /// Shortcut changes from the `[keys]` table: action name → keys, e.g.
+    /// `bookmarks = "cmd+shift+b"`. An empty string turns a shortcut off.
+    pub keys: BTreeMap<String, String>,
 }
 
 /// Built-in slash commands. `{q}` is replaced by the URL-encoded text after the name.
@@ -49,6 +52,7 @@ impl Default for Config {
             search: "duckduckgo".into(),
             slash: BTreeMap::new(),
             default_zoom: 1.0,
+            keys: BTreeMap::new(),
         }
     }
 }

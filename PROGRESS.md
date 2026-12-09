@@ -205,3 +205,68 @@ Milestone 5 was paused: its started work is saved in `git stash` ("Milestone 5 i
 - Opening the DMG on another Mac. It's signed ad hoc, not with an Apple Developer ID, so another Mac blocks the first open.
 - On macOS 15 or later, the person must try to open it once, then use System Settings → Privacy & Security → Open Anyway. (Right-click → Open works on older macOS.)
 - Removing that warning needs a paid Apple Developer account for signing and notarisation.
+
+## Batch: shortcuts, palette, bookmarks, history, import, private tabs, session, downloads, PiP, reader, global hotkey
+
+The owner asked for these, plus picks from my recommended list.
+
+**Built**
+- `src/keys.rs`: every action in one table: id, title, method, default keys, help text.
+  - The menu (which delivers shortcuts) and the ⌘K palette are built from it.
+  - `[keys]` in config.toml changes any shortcut, e.g. `bookmarks = "cmd+shift+b"`; `""` turns one off.
+  - Shortcuts must include Cmd or Ctrl, so web pages keep plain typing.
+- **⌘K command palette**: every action by name, with its shortcut.
+- **Bookmarks**: ⌘D adds or removes the current page, ⌘B lists them, Cmd+Backspace deletes one.
+- **History**: ⌘Y, kept to 3000 pages.
+- Typing in ⌘T or ⌘L suggests open tabs, then bookmarks, then history. Plain Return still opens what you typed; ↓ picks a suggestion.
+- **Import** (palette → "Import bookmarks", `src/import.rs`):
+  - Chrome, Brave, Edge, Arc and Vivaldi, all profiles merged (Chromium JSON).
+  - Firefox, through macOS's own `/usr/bin/sqlite3` reading a copy of `places.sqlite`.
+  - Safari, by reading its plist.
+  - Any exported `.html` bookmarks file. Safari's own file is protected by macOS, so the app points you to Safari → File → Export.
+- **Private tabs** (⌘⇧N):
+  - Each one uses a non-persistent WebKit data store, records no history, and is never saved in the session.
+  - Leaving one locks it behind a black screen. Coming back asks for Touch ID or the Mac password (LocalAuthentication); Return retries.
+- **Session restore**: tabs are saved to `session.tsv` and restored unloaded. Each loads only when opened.
+- **Downloads**:
+  - Anything WebKit can't show, or that the server marks as an attachment, goes to ~/Downloads with a non-clobbering name (a path-traversal-safe helper with tests).
+  - ⌘⇧J lists downloads: Return opens one, ⌘Return shows it in Finder.
+  - A tab opened only to download is closed.
+  - ⌘-click opens links in a new tab.
+- **Picture in picture** (⌘⇧P) and **reader mode** (⌘⇧R, press again to go back).
+- **Global hotkey** ⌃⌥Space, through Carbon `RegisterEventHotKey`. It brings Gen Z up with the command bar from any app, and pressing it again hides Gen Z.
+- A glass toast pill for short confirmations.
+
+**Tested**
+- 35 `cargo test` tests, including:
+  - shortcut parsing, printing and conflicts;
+  - history dedupe and download naming;
+  - Chromium and HTML bookmark parsing;
+  - hotkey key codes.
+- Live, with a throwaway HOME so none of the owner's files were touched:
+  - the palette and its filtering;
+  - ⌘D toast, ⌘B list and suggestions;
+  - reader mode on Wikipedia, after a fix that skips info boxes;
+  - import from a fake two-profile Chrome folder (3 bookmarks);
+  - the private tab labelled "Private", locking, and the Touch ID sheet appearing (cancelled);
+  - the global hotkey from Finder;
+  - session restore after a relaunch;
+  - a zip download with the blank tab closed;
+  - picture-in-picture floating a video.
+
+**Not tested by me**
+- Successful Touch ID (needs the owner's finger).
+- Reading real Chrome, Firefox or Safari data. macOS blocks this from my shell ("Operation not permitted"). The real app should get macOS's "access data from other apps" prompt.
+- A YouTube video in picture-in-picture: the script reaches only videos in the page itself, not in embedded frames.
+
+**Changes and private APIs**
+- Picture-in-picture needs WebKit's private `_setAllowsPictureInPictureMediaPlayback:`. It's checked with `respondsToSelector:` first, so a future macOS can only disable it, not crash the app.
+- Safari import falls back to the exported file, because reading Safari's own file needs Full Disk Access.
+
+**Memory cost**
+- New crates:
+  - `serde_json`: used only while importing.
+  - `objc2-local-authentication`: bindings only.
+- History in memory: about 300 KB at most.
+- The hotkey costs nothing while idle.
+- Restored tabs cost nothing until opened, which saves memory compared with loading them all.

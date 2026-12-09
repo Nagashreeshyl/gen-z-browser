@@ -1,17 +1,19 @@
-//! Tabs (with no tab bar), the floating glass command bar, tab switching, the video
-//! home page and per-site zoom.
+//! Tabs (with no tab bar), the floating glass command bar and its lists, the video home
+//! page, private tabs, downloads and page tools (zoom, reader, picture in picture).
 //!
 //! `Browser` is an Objective-C class written in Rust. It has to be one, because AppKit
 //! and WebKit call back into it: menu shortcuts call its action methods, the text field
-//! tells it about typing and Return/Escape, and WebKit reports page loads and popups.
+//! tells it about typing and Return/Escape, and WebKit reports page loads, popups and
+//! downloads.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
@@ -20,22 +22,28 @@ use objc2_app_kit::{
     NSFontWeightRegular, NSImage, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
     NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSTextAlignment, NSTextField,
     NSTextFieldDelegate, NSTextView, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWorkspace,
 };
 use objc2_foundation::{
-    NSBundle, NSData, NSError, NSMutableURLRequest, NSNotification, NSObject, NSObjectProtocol,
-    NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSURLResponse,
-    NSURLSession, NSURLSessionConfiguration,
+    NSArray, NSBundle, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSNotification,
+    NSObject, NSObjectProtocol, NSOperationQueue, NSProgressReporting, NSRect, NSSize, NSPoint,
+    NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
 };
+use objc2_local_authentication::{LAContext, LAPolicy};
 use objc2_quartz_core::kCACornerCurveContinuous;
 use objc2_web_kit::{
-    WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction, WKNavigationDelegate,
-    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+    WKWebsiteDataStore, WKWindowFeatures,
 };
 
 use crate::config::Config;
 use crate::home::{self, Source};
+use crate::import;
 use crate::input;
+use crate::keys::{self, Shortcut};
+use crate::store::{self, Bookmarks, Entry, History};
 use crate::tabs::{self, Mru, TabId};
 use crate::zoom::{self, Zooms};
 
@@ -44,16 +52,47 @@ use crate::zoom::{self, Zooms};
 enum Mode {
     /// Cmd+T: open what's typed in a new tab (the home page shows behind the bar).
     NewTab,
+    /// Cmd+Shift+N: the same, in a new private tab.
+    NewPrivate,
     /// Cmd+L: edit the current tab's URL.
     EditUrl,
     /// Cmd+F: find text in the page. Return = next match, Shift+Return = previous.
     Find,
     /// Cmd+E: pick a tab from a filtered list.
     Switch,
+    /// Cmd+K: run any action by name.
+    Palette,
+    Bookmarks,
+    History,
+    Downloads,
+    /// Pick a browser (or an exported file) to import bookmarks from.
+    Import,
+}
+
+/// What choosing a list row does.
+#[derive(Clone)]
+enum Pick {
+    Tab(TabId),
+    Url(String),
+    /// An index into `keys::ACTIONS`.
+    Action(usize),
+    /// An index into the downloads list.
+    Download(usize),
+    /// An index into `import::detect()`, or None for "From a bookmarks file…".
+    Import(Option<usize>),
+}
+
+/// One row of the bar's list: a short lead (tab number), a title, a right-hand note.
+struct Item {
+    lead: String,
+    title: String,
+    trail: String,
+    /// None = an information row (such as "No bookmarks yet") that can't be chosen.
+    pick: Option<Pick>,
 }
 
 // Sizes, in points.
-/// Rows shown at once in the tab switcher. Cmd+1…9 match these numbers.
+/// Rows shown at once. Cmd+1…9 match the switcher's numbers.
 const ROWS: usize = 9;
 const ROW_HEIGHT: f64 = 38.0;
 const BAR_HEIGHT: f64 = 58.0;
@@ -63,21 +102,38 @@ const ROW_RADIUS: f64 = 10.0;
 /// Virtual key codes (the same on every keyboard layout).
 const KEY_TAB: u16 = 48;
 const KEY_RETURN: u16 = 36;
+const KEY_ESCAPE: u16 = 53;
 /// The home page's origin. It isn't fetched; it only gives the page a stable web address
 /// so YouTube's player accepts being embedded in it.
 const HOME_ORIGIN: &str = "https://home.genz.local/";
+const READER_JS: &str = include_str!("reader.js");
+const PIP_JS: &str = include_str!("pip.js");
 
-/// One switcher row: a rounded highlight with the tab number, title and site.
-struct Row {
-    view: Retained<NSView>,
-    number: Retained<NSTextField>,
-    title: Retained<NSTextField>,
-    host: Retained<NSTextField>,
-}
-
+/// A tab. Its web view exists only while the tab is loaded: tabs restored from the last
+/// session have just an address and title until you open them, so they cost no memory.
 struct Tab {
     id: TabId,
-    view: Retained<WKWebView>,
+    view: RefCell<Option<Retained<WKWebView>>>,
+    url: RefCell<String>,
+    title: RefCell<String>,
+    /// Private tabs keep no history or cookies and are never saved.
+    private: bool,
+    /// A private tab you left: covered until Touch ID (or your password) opens it.
+    locked: Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DownloadState {
+    Running,
+    Done,
+    Failed,
+}
+
+struct Download {
+    task: Retained<WKDownload>,
+    name: String,
+    path: Option<PathBuf>,
+    state: Cell<DownloadState>,
 }
 
 pub struct Ivars {
@@ -90,27 +146,36 @@ pub struct Ivars {
     glass: Retained<NSVisualEffectView>,
     icon: Retained<NSImageView>,
     field: Retained<NSTextField>,
-    /// The hairline between the field and the switcher list.
+    /// The hairline between the field and the list.
     divider: Retained<NSView>,
-    /// Switcher rows, reused: their text changes, they're never recreated.
+    /// List rows, reused: their text changes, they're never recreated.
     rows: Vec<Row>,
-    /// Tabs in the order they were opened (= switcher order). Dropping a WKWebView
-    /// from this list ends its page.
+    /// A small glass pill at the bottom for short messages ("Bookmarked").
+    toast: Retained<NSVisualEffectView>,
+    toast_label: Retained<NSTextField>,
+    /// Covers a locked private tab.
+    lock_screen: Retained<NSView>,
+    /// Tabs in the order they were opened (= switcher order).
     tabs: RefCell<Vec<Tab>>,
     current: Cell<Option<TabId>>,
     next_id: Cell<TabId>,
     mru: RefCell<Mru>,
     /// While Ctrl is held after Ctrl+Tab: how many steps back in MRU order we are.
     cycle: Cell<Option<isize>>,
-    /// Switcher: positions (in `tabs`) matching the filter, and which one is selected.
-    results: RefCell<Vec<usize>>,
-    selected: Cell<usize>,
+    /// The bar's list and which row is selected (None = nothing picked yet: Return
+    /// opens what's typed).
+    items: RefCell<Vec<Item>>,
+    selected: Cell<Option<usize>>,
     mode: Cell<Mode>,
     /// Text last searched with Cmd+F, kept so Cmd+F again starts from it.
     last_find: RefCell<String>,
     search: String,
     /// Slash commands: name → URL template with `{q}`.
     slash: BTreeMap<String, String>,
+    bindings: RefCell<BTreeMap<&'static str, Option<Shortcut>>>,
+    bookmarks: RefCell<Bookmarks>,
+    history: RefCell<History>,
+    downloads: RefCell<Vec<Download>>,
     /// The home page's web view. It exists only while the home page is on screen, so
     /// its video costs nothing the rest of the time.
     home: RefCell<Option<Retained<WKWebView>>>,
@@ -119,8 +184,16 @@ pub struct Ivars {
     zooms: RefCell<Zooms>,
     /// Fetches wallpaper pages to find their video. Its callbacks run on the main thread.
     session: Retained<NSURLSession>,
-    /// One configuration shared by all tabs, so they share cookies and logins.
+    /// One configuration shared by all normal tabs, so they share cookies and logins.
     web_config: Retained<WKWebViewConfiguration>,
+}
+
+/// One list row: a rounded highlight with a lead, title and right-hand note.
+struct Row {
+    view: Retained<NSView>,
+    lead: Retained<NSTextField>,
+    title: Retained<NSTextField>,
+    trail: Retained<NSTextField>,
 }
 
 define_class!(
@@ -141,16 +214,21 @@ define_class!(
             self.open_bar(Mode::NewTab);
         }
 
+        #[unsafe(method(newPrivateTab:))]
+        fn new_private_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::NewPrivate);
+        }
+
         #[unsafe(method(editURL:))]
         fn edit_url_action(&self, _sender: Option<&AnyObject>) {
-            if self.current_view().is_some() {
+            if self.page().is_some() {
                 self.open_bar(Mode::EditUrl);
             }
         }
 
         #[unsafe(method(findInPage:))]
         fn find_action(&self, _sender: Option<&AnyObject>) {
-            if self.current_view().is_some() {
+            if self.page().is_some() {
                 self.open_bar(Mode::Find);
             }
         }
@@ -158,6 +236,36 @@ define_class!(
         #[unsafe(method(switchTab:))]
         fn switch_action(&self, _sender: Option<&AnyObject>) {
             self.open_bar(Mode::Switch);
+        }
+
+        #[unsafe(method(commandPalette:))]
+        fn palette_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Palette);
+        }
+
+        #[unsafe(method(showBookmarks:))]
+        fn bookmarks_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Bookmarks);
+        }
+
+        #[unsafe(method(showHistory:))]
+        fn history_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::History);
+        }
+
+        #[unsafe(method(showDownloads:))]
+        fn downloads_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Downloads);
+        }
+
+        #[unsafe(method(importBookmarks:))]
+        fn import_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Import);
+        }
+
+        #[unsafe(method(addBookmark:))]
+        fn add_bookmark_action(&self, _sender: Option<&AnyObject>) {
+            self.toggle_bookmark();
         }
 
         /// Cmd+1…9: the menu item's tag holds the number.
@@ -180,17 +288,17 @@ define_class!(
         // because they return an optional WKNavigation we ignore. Safe on the main thread.
         #[unsafe(method(back:))]
         fn back_action(&self, _sender: Option<&AnyObject>) {
-            if let Some(w) = self.current_view() { unsafe { w.goBack() }; }
+            if let Some(w) = self.page() { unsafe { w.goBack() }; }
         }
 
         #[unsafe(method(forward:))]
         fn forward_action(&self, _sender: Option<&AnyObject>) {
-            if let Some(w) = self.current_view() { unsafe { w.goForward() }; }
+            if let Some(w) = self.page() { unsafe { w.goForward() }; }
         }
 
         #[unsafe(method(reloadPage:))]
         fn reload_action(&self, _sender: Option<&AnyObject>) {
-            if let Some(w) = self.current_view() { unsafe { w.reload() }; }
+            if let Some(w) = self.page() { unsafe { w.reload() }; }
         }
 
         #[unsafe(method(zoomIn:))]
@@ -207,6 +315,22 @@ define_class!(
         fn zoom_reset_action(&self, _sender: Option<&AnyObject>) {
             self.zoom_by(None);
         }
+
+        #[unsafe(method(readerMode:))]
+        fn reader_action(&self, _sender: Option<&AnyObject>) {
+            self.reader();
+        }
+
+        #[unsafe(method(pictureInPicture:))]
+        fn pip_action(&self, _sender: Option<&AnyObject>) {
+            self.picture_in_picture();
+        }
+
+        /// Called by `performSelector:withObject:afterDelay:` a moment after a toast.
+        #[unsafe(method(hideToast:))]
+        fn hide_toast(&self, _sender: Option<&AnyObject>) {
+            self.ivars().toast.setHidden(true);
+        }
     }
 
     unsafe impl NSObjectProtocol for Browser {}
@@ -215,11 +339,12 @@ define_class!(
     // protocol's methods with the right signatures.
     unsafe impl NSControlTextEditingDelegate for Browser {
         // AppKit turns special keys into commands: Return = `insertNewline:`,
-        // Escape = `cancelOperation:`, arrows = `moveUp:`/`moveDown:`. Cmd+Return has no
-        // command of its own and arrives as `noop:`, so we check the key itself.
+        // Escape = `cancelOperation:`, arrows = `moveUp:`/`moveDown:`,
+        // Cmd+Backspace = `deleteToBeginningOfLine:`. Cmd+Return has no command of its
+        // own and arrives as `noop:`, so we check the key itself.
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn do_command(&self, _control: &NSControl, _view: &NSTextView, command: Sel) -> bool {
-            let switching = self.ivars().mode.get() == Mode::Switch;
+            let mode = self.ivars().mode.get();
             let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
             let cmd_return = event.is_some_and(|e| {
                 e.r#type() == NSEventType::KeyDown
@@ -232,11 +357,14 @@ define_class!(
             } else if command == sel!(cancelOperation:) {
                 self.hide_bar();
                 true
-            } else if switching && command == sel!(moveDown:) {
+            } else if mode != Mode::Find && command == sel!(moveDown:) {
                 self.move_selection(1);
                 true
-            } else if switching && command == sel!(moveUp:) {
+            } else if mode != Mode::Find && command == sel!(moveUp:) {
                 self.move_selection(-1);
+                true
+            } else if mode == Mode::Bookmarks && command == sel!(deleteToBeginningOfLine:) {
+                self.delete_selected_bookmark();
                 true
             } else {
                 false // not ours: let the text field handle it (left/right, delete…)
@@ -246,8 +374,8 @@ define_class!(
         /// Called after every keystroke that changes the text.
         #[unsafe(method(controlTextDidChange:))]
         fn text_changed(&self, _note: &NSNotification) {
-            if self.ivars().mode.get() == Mode::Switch {
-                self.refresh_switcher(false);
+            if self.ivars().mode.get() != Mode::Find {
+                self.refresh_list(false);
             }
         }
     }
@@ -265,22 +393,135 @@ define_class!(
             _action: &WKNavigationAction,
             _features: &WKWindowFeatures,
         ) -> *mut WKWebView {
+            // A popup from a private tab uses the private tab's storage, so it's private too.
+            // unsafe: plain property getters, marked unsafe by the binding.
+            let private = unsafe { !config.websiteDataStore().isPersistent() };
             // WebKit loads the page into the view we return, so we don't load anything.
             // Objective-C methods named like this hand back an "autoreleased" object: the
             // caller takes its own reference before the autorelease pool frees ours.
-            Retained::autorelease_return(self.add_tab(config))
+            Retained::autorelease_return(self.add_tab(config, private))
         }
     }
 
-    // WKNavigationDelegate: WebKit reports page-load progress here.
+    // WKNavigationDelegate: WebKit reports page-load progress here and asks what to do
+    // with each link and response.
     unsafe impl WKNavigationDelegate for Browser {
+        /// Before following a link. Cmd+click opens it in a new tab; links marked as
+        /// downloads become downloads.
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_action(
+            &self,
+            _view: &WKWebView,
+            action: &WKNavigationAction,
+            decide: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            // unsafe: plain property getters on a valid object, marked unsafe by the binding.
+            let (download, cmd_click, url) = unsafe {
+                (
+                    action.shouldPerformDownload(),
+                    action.navigationType() == WKNavigationType::LinkActivated
+                        && action.modifierFlags().contains(NSEventModifierFlags::Command),
+                    action.request().URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()),
+                )
+            };
+            let policy = if download {
+                WKNavigationActionPolicy::Download
+            } else if let (true, Some(url)) = (cmd_click, url) {
+                let config = self.ivars().web_config.clone();
+                let view = self.add_tab(&config, false);
+                load(&view, &url);
+                WKNavigationActionPolicy::Cancel
+            } else {
+                WKNavigationActionPolicy::Allow
+            };
+            decide.call((policy,));
+        }
+
+        /// After the server answers. Anything WebKit can't show (a zip, a dmg) or that the
+        /// server marks as an attachment is downloaded instead of shown.
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_response(
+            &self,
+            _view: &WKWebView,
+            response: &WKNavigationResponse,
+            decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            // unsafe: plain property getters on valid objects.
+            let showable = unsafe { response.canShowMIMEType() };
+            let attachment = unsafe { response.response() }
+                .downcast::<NSHTTPURLResponse>()
+                .ok()
+                .and_then(|r| r.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
+                .is_some_and(|v| v.to_string().trim_start().to_lowercase().starts_with("attachment"));
+            let policy = if !showable || attachment {
+                WKNavigationResponsePolicy::Download
+            } else {
+                WKNavigationResponsePolicy::Allow
+            };
+            decide.call((policy,));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_download(&self, _view: &WKWebView, _action: &WKNavigationAction, task: &WKDownload) {
+            self.start_download(task);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_download(&self, view: &WKWebView, _response: &WKNavigationResponse, task: &WKDownload) {
+            self.start_download(task);
+            // A tab opened only to download a file would stay blank: close it.
+            // (Its back/forward list is empty when no page ever showed in it.)
+            // unsafe: plain property getters on a valid web view.
+            let never_showed = unsafe { view.backForwardList().currentItem().is_none() };
+            if never_showed && self.page().is_some_and(|p| std::ptr::eq(&*p, view)) {
+                self.close_tab();
+            }
+        }
+
         /// "Commit" = the new page's address is final and its content starts arriving:
         /// the right moment to apply that site's remembered zoom.
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            let zoom = self.ivars().zooms.borrow().get(&current_url(Some(view.retain())));
+            let zoom = self.ivars().zooms.borrow().get(&url_of(view));
             // unsafe: a plain property setter, marked unsafe by the binding.
             unsafe { view.setPageZoom(zoom) };
+        }
+
+        /// The page finished loading: remember it in history and in the saved session.
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn did_finish(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.page_loaded(view);
+        }
+    }
+
+    // WKDownloadDelegate: a download asks where to save, then reports how it ended.
+    unsafe impl WKDownloadDelegate for Browser {
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn download_destination(
+            &self,
+            task: &WKDownload,
+            _response: &NSURLResponse,
+            name: &NSString,
+            reply: &block2::DynBlock<dyn Fn(*mut NSURL)>,
+        ) {
+            let folder = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads");
+            let path = store::unique_path(&folder, &name.to_string(), |p| p.exists());
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            if let Some(d) = self.ivars().downloads.borrow_mut().iter_mut().find(|d| same(&d.task, task)) {
+                d.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                d.path = Some(path);
+            }
+            reply.call((Retained::as_ptr(&url) as *mut NSURL,));
+        }
+
+        #[unsafe(method(downloadDidFinish:))]
+        fn download_finished(&self, task: &WKDownload) {
+            self.download_ended(task, DownloadState::Done);
+        }
+
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn download_failed(&self, task: &WKDownload, _error: &NSError, _resume: Option<&NSData>) {
+            self.download_ended(task, DownloadState::Failed);
         }
     }
 );
@@ -299,47 +540,18 @@ impl Browser {
             layer.setShadowOpacity(0.5);
             layer.setShadowRadius(30.0);
             // Core Animation's y axis points up here, so a negative offset drops the shadow.
-            layer.setShadowOffset(objc2_foundation::NSSize::new(0.0, -14.0));
+            layer.setShadowOffset(NSSize::new(0.0, -14.0));
         }
         // Dark appearance: the blur and every control inside render in Dark Mode, whatever
         // the system setting, so the bar is always black glass with white text.
-        // unsafe: reading an Apple-provided global constant; it always exists.
-        bar.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+        bar.setAppearance(dark().as_deref());
         bar.setHidden(true);
 
-        // NSVisualEffectView: the macOS blur material used by Spotlight and menus.
-        // It blurs whatever is behind it (here, the page).
-        let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-        glass.setMaterial(NSVisualEffectMaterial::HUDWindow); // the darkest system glass
-        glass.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow); // blur our page, not the desktop
-        glass.setState(NSVisualEffectState::Active); // blur even when the window isn't focused
+        let glass = glass_view(mtm, RADIUS);
         glass.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        // A view's "layer" is its Core Animation drawing surface. Rounding its corners with
-        // the continuous curve (cornerCurve) gives the squircle shape of macOS icons.
-        glass.setWantsLayer(true);
-        if let Some(layer) = glass.layer() {
-            layer.setCornerRadius(RADIUS);
-            // unsafe: reading an Apple-provided global string constant; it always exists.
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-            layer.setMasksToBounds(true);
-            layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.14).CGColor()));
-        }
         bar.addSubview(&glass);
-
-        // A black wash under the content keeps white text readable over white pages,
-        // where the blur alone turns light grey.
-        let tint = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-        tint.setWantsLayer(true);
-        if let Some(layer) = tint.layer() {
-            layer.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.42).CGColor()));
-        }
-        tint.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        glass.addSubview(&tint);
 
         // NSImageView showing an SF Symbol: Apple's own icon set, drawn in the system font's
         // stroke, so it matches the text. The symbol changes with the bar's mode.
@@ -367,7 +579,21 @@ impl Browser {
         glass.addSubview(&divider);
 
         let rows: Vec<Row> = (0..ROWS).map(|_| make_row(&glass)).collect();
+
+        // The toast: a small glass pill with one line of text.
+        let toast = glass_view(mtm, 18.0);
+        toast.setAppearance(dark().as_deref());
+        let toast_label = label(mtm, 14.0, true, &primary());
+        toast_label.setAlignment(NSTextAlignment::Center);
+        toast.addSubview(&toast_label);
+        toast.setHidden(true);
+
+        // The lock screen: solid black, so nothing of the private page shows through.
+        let lock_screen = lock_view(mtm, root.bounds());
+
+        root.addSubview(&lock_screen);
         root.addSubview(&bar);
+        root.addSubview(&toast);
 
         // NSURLSession is macOS's HTTP client. Giving it the main queue means its
         // callbacks run on the main thread, where they may touch views.
@@ -380,14 +606,6 @@ impl Browser {
             )
         };
 
-        // unsafe: plain constructor and property setter, marked unsafe by the binding.
-        let web_config = unsafe { WKWebViewConfiguration::new(mtm) };
-        // Sites decide what to serve from the "user agent", the browser's name tag. A bare
-        // WKWebView's tag lacks Safari's version, so some sites treat it as an old or
-        // embedded browser and break (Google sign-in refuses it). Adding Safari's own
-        // version makes them serve exactly what Safari gets.
-        unsafe { web_config.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_user_agent()))) };
-
         let saved_video = std::fs::read_to_string(home::saved_path()).ok().map(|s| s.trim().to_string());
 
         let this = Self::alloc(mtm).set_ivars(Ivars {
@@ -399,22 +617,29 @@ impl Browser {
             field,
             divider,
             rows,
+            toast,
+            toast_label,
+            lock_screen,
             tabs: RefCell::new(Vec::new()),
             current: Cell::new(None),
             next_id: Cell::new(1),
             mru: RefCell::new(Mru::default()),
             cycle: Cell::new(None),
-            results: RefCell::new(Vec::new()),
-            selected: Cell::new(0),
+            items: RefCell::new(Vec::new()),
+            selected: Cell::new(None),
             mode: Cell::new(Mode::NewTab),
             last_find: RefCell::new(String::new()),
             search: input::search_template(&cfg.search).to_string(),
             slash: cfg.slash_commands(),
+            bindings: RefCell::new(keys::bindings(&cfg.keys)),
+            bookmarks: RefCell::new(Bookmarks::load()),
+            history: RefCell::new(History::load()),
+            downloads: RefCell::new(Vec::new()),
             home: RefCell::new(None),
             home_video: RefCell::new(saved_video.filter(|s| !s.is_empty())),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
-            web_config,
+            web_config: make_config(mtm, false),
         });
         // unsafe: calling NSObject's `init` on our freshly allocated object, as every
         // Objective-C object must be initialized once before use.
@@ -423,41 +648,74 @@ impl Browser {
         // main() keeps it alive for the life of the app.
         unsafe { this.ivars().field.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         window.setContentView(Some(&this.ivars().root));
-        this.show_home(); // launch opens on the home page
+        this.restore_session();
+        this.show_home(); // launch opens on the home page; the restored tabs wait behind it
         this
+    }
+
+    /// The global hotkey: from another app, bring Gen Z forward with the command bar
+    /// open; pressed again while it's open, hide Gen Z and go back.
+    pub fn summon(&self) {
+        let iv = self.ivars();
+        let app = NSApplication::sharedApplication(self.mtm());
+        if app.isActive() && !iv.bar.isHidden() {
+            self.hide_bar();
+            app.hide(None);
+            return;
+        }
+        app.unhide(None);
+        #[allow(deprecated)] // `activate` won't take focus from the app in front
+        app.activateIgnoringOtherApps(true);
+        iv.window.makeKeyAndOrderFront(None);
+        self.open_bar(Mode::NewTab);
+    }
+
+    /// The shortcut for an action, for the menu and the palette.
+    pub fn shortcut(&self, id: &str) -> Option<Shortcut> {
+        self.ivars().bindings.borrow().get(id).cloned().flatten()
     }
 
     /// Key handling that has to happen before any view sees the key. A "local monitor"
     /// sees every key event in our app first; returning null from it drops the event.
     /// - Ctrl+Tab: menu shortcuts can't tell when Ctrl is released, the monitor can.
     /// - Cmd+V on the home page: sets the home video from the clipboard.
+    /// - Esc on the home page: back to the tab you were on.
+    /// - Return on a locked private tab: ask for Touch ID again.
     pub fn install_key_monitor(this: &Retained<Self>) -> Option<Retained<AnyObject>> {
         let browser = this.clone();
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // unsafe: AppKit passes a valid event that lives at least for this call.
             let e = unsafe { event.as_ref() };
+            let iv = browser.ivars();
             let flags = e.modifierFlags();
             let ctrl = flags.contains(NSEventModifierFlags::Control);
             let cmd = flags.contains(NSEventModifierFlags::Command);
-            match e.r#type() {
-                NSEventType::KeyDown if ctrl && e.keyCode() == KEY_TAB => {
-                    browser.cycle_step(flags.contains(NSEventModifierFlags::Shift));
-                    std::ptr::null_mut()
+            let bar_hidden = iv.bar.isHidden();
+            let key_down = e.r#type() == NSEventType::KeyDown;
+            if key_down && ctrl && e.keyCode() == KEY_TAB {
+                browser.cycle_step(flags.contains(NSEventModifierFlags::Shift));
+                std::ptr::null_mut()
+            } else if key_down
+                && cmd
+                && bar_hidden
+                && browser.home_on_screen()
+                && e.charactersIgnoringModifiers().is_some_and(|c| c.to_string() == "v")
+            {
+                browser.paste_home_video();
+                std::ptr::null_mut()
+            } else if key_down && bar_hidden && browser.home_on_screen() && e.keyCode() == KEY_ESCAPE {
+                if let Some(id) = iv.current.get() {
+                    browser.show(id);
                 }
-                NSEventType::KeyDown
-                    if cmd
-                        && browser.home_on_screen()
-                        && browser.ivars().bar.isHidden()
-                        && e.charactersIgnoringModifiers().is_some_and(|c| c.to_string() == "v") =>
-                {
-                    browser.paste_home_video();
-                    std::ptr::null_mut()
-                }
-                NSEventType::FlagsChanged if !ctrl => {
-                    browser.cycle_end();
-                    event.as_ptr()
-                }
-                _ => event.as_ptr(),
+                std::ptr::null_mut()
+            } else if key_down && bar_hidden && !iv.lock_screen.isHidden() && e.keyCode() == KEY_RETURN {
+                browser.unlock_current();
+                std::ptr::null_mut()
+            } else if e.r#type() == NSEventType::FlagsChanged && !ctrl {
+                browser.cycle_end();
+                event.as_ptr()
+            } else {
+                event.as_ptr()
             }
         });
         // unsafe: the binding marks this unsafe; the block is valid and AppKit keeps its
@@ -472,12 +730,17 @@ impl Browser {
 
     // ---------- tabs ----------
 
-    fn view_of(&self, id: TabId) -> Option<Retained<WKWebView>> {
-        self.ivars().tabs.borrow().iter().find(|t| t.id == id).map(|t| t.view.clone())
+    fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.ivars().tabs.borrow().iter().position(|t| t.id == id)
     }
 
-    fn current_view(&self) -> Option<Retained<WKWebView>> {
-        self.view_of(self.ivars().current.get()?)
+    /// The current tab's web view, if it's loaded and on screen (not under the home page).
+    fn page(&self) -> Option<Retained<WKWebView>> {
+        if self.home_on_screen() {
+            return None;
+        }
+        let id = self.ivars().current.get()?;
+        self.ivars().tabs.borrow().iter().find(|t| t.id == id)?.view.borrow().clone()
     }
 
     fn make_web_view(&self, config: &WKWebViewConfiguration) -> Retained<WKWebView> {
@@ -490,70 +753,116 @@ impl Browser {
         view.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        view
-    }
-
-    /// Makes a new tab and puts it in front.
-    fn add_tab(&self, config: &WKWebViewConfiguration) -> Retained<WKWebView> {
-        let iv = self.ivars();
-        let view = self.make_web_view(config);
         // unsafe: both delegates are weak references; `self` lives as long as the app.
         unsafe {
             view.setUIDelegate(Some(ProtocolObject::from_ref(self)));
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
         }
-        let id = iv.next_id.get();
-        iv.next_id.set(id + 1);
-        iv.tabs.borrow_mut().push(Tab { id, view: view.clone() });
+        view
+    }
+
+    /// Makes a new loaded tab and puts it in front.
+    fn add_tab(&self, config: &WKWebViewConfiguration, private: bool) -> Retained<WKWebView> {
+        let view = self.make_web_view(config);
+        let id = self.push_tab(Some(view.clone()), Entry { url: String::new(), title: String::new() }, private);
         self.show(id);
         view
+    }
+
+    fn push_tab(&self, view: Option<Retained<WKWebView>>, entry: Entry, private: bool) -> TabId {
+        let iv = self.ivars();
+        let id = iv.next_id.get();
+        iv.next_id.set(id + 1);
+        iv.tabs.borrow_mut().push(Tab {
+            id,
+            view: RefCell::new(view),
+            url: RefCell::new(entry.url),
+            title: RefCell::new(entry.title),
+            private,
+            locked: Cell::new(false),
+        });
+        id
     }
 
     /// Puts tab `id` on screen and makes it the most recently used.
     fn show(&self, id: TabId) {
         self.display(id);
         self.ivars().mru.borrow_mut().touch(id);
+        self.unlock_current();
+        self.save_session();
     }
 
     /// Puts tab `id` on screen without changing MRU order (used while Ctrl+Tab cycles).
-    /// Only the visible page is in the view tree.
+    /// Only the visible page is in the view tree. An unloaded tab loads now.
     fn display(&self, id: TabId) {
         let iv = self.ivars();
-        let Some(view) = self.view_of(id) else { return };
+        let Some(pos) = self.tab_index(id) else { return };
         self.drop_home();
-        if let Some(old) = self.current_view() {
-            old.removeFromSuperview();
+        let old = iv.current.get();
+        let tabs = iv.tabs.borrow();
+        if let Some(old) = old.and_then(|o| tabs.iter().find(|t| t.id == o)) {
+            if let Some(view) = old.view.borrow().as_ref() {
+                view.removeFromSuperview();
+            }
+            // Leaving a private tab locks it.
+            if old.private && old.id != id {
+                old.locked.set(true);
+            }
         }
+        let tab = &tabs[pos];
+        let existing = tab.view.borrow().clone();
+        let view = existing.unwrap_or_else(|| {
+            let config = if tab.private { make_config(self.mtm(), true) } else { iv.web_config.clone() };
+            let view = self.make_web_view(&config);
+            load(&view, &tab.url.borrow());
+            *tab.view.borrow_mut() = Some(view.clone());
+            view
+        });
+        let locked = tab.locked.get();
+        drop(tabs);
         self.put_on_screen(&view);
         iv.current.set(Some(id));
+        iv.lock_screen.setHidden(!locked);
         if iv.bar.isHidden() {
-            iv.window.makeFirstResponder(Some(&view));
+            if locked {
+                iv.window.makeFirstResponder(None);
+            } else {
+                iv.window.makeFirstResponder(Some(&view));
+            }
         }
     }
 
     fn put_on_screen(&self, view: &NSView) {
         let iv = self.ivars();
         view.setFrame(iv.root.bounds());
-        // Below the bar, so the bar stays on top of every page.
-        iv.root.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Below, Some(&iv.bar));
+        // Below the lock screen and the bar, so they stay on top of every page.
+        iv.root.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Below, Some(&iv.lock_screen));
     }
 
     fn close_tab(&self) {
         let iv = self.ivars();
+        if self.home_on_screen() && iv.bar.isHidden() {
+            return; // Cmd+W on the home page has no tab to close
+        }
         let Some(id) = iv.current.get() else { return };
         // Removing the view and dropping the last reference destroys the web view,
         // which ends its page and frees that memory.
-        if let Some(view) = self.current_view() {
+        let removed = self.tab_index(id).map(|p| iv.tabs.borrow_mut().remove(p));
+        if let Some(view) = removed.as_ref().and_then(|t| t.view.borrow().clone()) {
             view.removeFromSuperview();
         }
-        iv.tabs.borrow_mut().retain(|t| t.id != id);
+        drop(removed);
         iv.mru.borrow_mut().remove(id);
         iv.current.set(None);
+        iv.lock_screen.setHidden(true);
         let next = iv.mru.borrow().back(0); // the tab you used before this one
         self.hide_bar();
         match next {
             Some(next) => self.show(next),
-            None => self.show_home(), // nothing open: back to the home page
+            None => {
+                self.save_session();
+                self.show_home(); // nothing open: back to the home page
+            }
         }
     }
 
@@ -576,16 +885,115 @@ impl Browser {
             && let Some(id) = iv.current.get()
         {
             iv.mru.borrow_mut().touch(id);
+            self.unlock_current();
         }
     }
 
-    /// Cmd+= / Cmd+- (`Some(in)`) or Cmd+0 (`None`), remembered for the current site.
-    fn zoom_by(&self, direction: Option<bool>) {
-        if self.home_on_screen() {
+    /// A page finished loading: update its tab, history and the saved session.
+    fn page_loaded(&self, view: &WKWebView) {
+        let iv = self.ivars();
+        let (url, title) = (url_of(view), title_of(view));
+        let mut private = true;
+        for tab in iv.tabs.borrow().iter() {
+            if tab.view.borrow().as_deref().is_some_and(|v| std::ptr::eq(v, view)) {
+                *tab.url.borrow_mut() = url.clone();
+                *tab.title.borrow_mut() = title.clone();
+                private = tab.private;
+            }
+        }
+        if !private {
+            iv.history.borrow_mut().add(&url, &title);
+            self.save_session();
+        }
+    }
+
+    fn save_session(&self) {
+        let iv = self.ivars();
+        let tabs = iv.tabs.borrow();
+        let saved: Vec<&Tab> = tabs.iter().filter(|t| !t.private && !t.url.borrow().is_empty()).collect();
+        let current = saved.iter().position(|t| Some(t.id) == iv.current.get()).unwrap_or(0);
+        let entries: Vec<Entry> =
+            saved.iter().map(|t| Entry { url: t.url.borrow().clone(), title: t.title.borrow().clone() }).collect();
+        store::save_session(&entries, current);
+    }
+
+    /// Brings back the last session's tabs, unloaded: each loads when you open it.
+    fn restore_session(&self) {
+        let iv = self.ivars();
+        let (entries, current) = store::load_session();
+        let ids: Vec<TabId> = entries.into_iter().map(|e| self.push_tab(None, e, false)).collect();
+        // MRU order: the others, then the tab that was on screen last.
+        for (i, id) in ids.iter().enumerate() {
+            if i != current {
+                iv.mru.borrow_mut().touch(*id);
+            }
+        }
+        if let Some(&id) = ids.get(current).or(ids.last()) {
+            iv.mru.borrow_mut().touch(id);
+            iv.current.set(Some(id));
+        }
+    }
+
+    // ---------- private tabs ----------
+
+    /// If the tab on screen is a locked private tab, ask for Touch ID (or the Mac's
+    /// password) and uncover it on success.
+    fn unlock_current(&self) {
+        let iv = self.ivars();
+        let Some(id) = iv.current.get() else { return };
+        let locked = iv.tabs.borrow().iter().any(|t| t.id == id && t.locked.get());
+        if !locked || self.home_on_screen() {
             return;
         }
-        let Some(view) = self.current_view() else { return };
-        let url = current_url(Some(view.clone()));
+        // LAContext is macOS's LocalAuthentication: the same Touch ID / password sheet
+        // that unlocks Notes or 1Password. "DeviceOwnerAuthentication" accepts Touch ID
+        // and falls back to the login password, so it works on Macs without Touch ID.
+        // unsafe: plain constructor, marked unsafe by the binding.
+        let context = unsafe { LAContext::new() };
+        let browser = self.retain();
+        let reply = RcBlock::new(move |ok: Bool, _error: *mut NSError| {
+            // The answer arrives on a background thread; views may only be touched on the
+            // main thread, so hop to the main queue first.
+            let browser = browser.clone();
+            let on_main = RcBlock::new(move || {
+                if ok.as_bool() {
+                    browser.unlocked(id);
+                }
+            });
+            // unsafe: the binding marks this unsafe; the block is valid and the queue
+            // keeps it alive until it has run.
+            unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&on_main) };
+        });
+        // unsafe: the binding marks this unsafe; the reason string and block are valid,
+        // and LocalAuthentication keeps the block alive until it has answered.
+        unsafe {
+            context.evaluatePolicy_localizedReason_reply(
+                LAPolicy::DeviceOwnerAuthentication,
+                &NSString::from_str("open your private tab"),
+                &reply,
+            );
+        }
+    }
+
+    fn unlocked(&self, id: TabId) {
+        let iv = self.ivars();
+        if let Some(tab) = iv.tabs.borrow().iter().find(|t| t.id == id) {
+            tab.locked.set(false);
+        }
+        if iv.current.get() == Some(id) {
+            iv.lock_screen.setHidden(true);
+            if let Some(view) = self.page() {
+                iv.window.makeFirstResponder(Some(&view));
+            }
+        }
+    }
+
+    // ---------- page tools ----------
+
+    /// Cmd+= / Cmd+- (`Some(in)`) or Cmd+0 (`None`), remembered for the current site.
+    fn zoom_by(&self, direction: Option<bool>) {
+        let Some(view) = self.page() else { return };
+        let url = url_of(&view);
         // unsafe: plain property getter/setter, marked unsafe by the binding.
         let now = unsafe { view.pageZoom() };
         let next = match direction {
@@ -594,6 +1002,140 @@ impl Browser {
         };
         unsafe { view.setPageZoom(next) };
         self.ivars().zooms.borrow_mut().set(&url, next);
+        self.toast(&format!("{}%", (next * 100.0).round()));
+    }
+
+    /// Cmd+Shift+R: rebuild the page as clean text, or reload it to go back.
+    fn reader(&self) {
+        let Some(view) = self.page() else { return };
+        let browser = self.retain();
+        self.run_js(&view, READER_JS, move |result| {
+            let kept = result
+                .and_then(|r| r.downcast::<objc2_foundation::NSNumber>().ok())
+                .map_or(0, |n| n.integerValue());
+            if kept == 0 {
+                // Already in reader mode (or not an article): reload restores the page.
+                // unsafe: reload returns a navigation object we ignore.
+                if let Some(v) = browser.page() {
+                    unsafe { v.reload() };
+                }
+            }
+        });
+    }
+
+    /// Cmd+Shift+P: float the page's video over every app.
+    fn picture_in_picture(&self) {
+        let Some(view) = self.page() else { return };
+        let browser = self.retain();
+        self.run_js(&view, PIP_JS, move |result| {
+            let answer = result.and_then(|r| r.downcast::<NSString>().ok()).map(|s| s.to_string()).unwrap_or_default();
+            match answer.as_str() {
+                "on" | "off" => {}
+                "none" => browser.toast("No video on this page"),
+                _ => browser.toast("This video can't float"),
+            }
+        });
+    }
+
+    /// Runs a script in the page and hands its result (if any) to `done`.
+    fn run_js(&self, view: &WKWebView, script: &str, done: impl Fn(Option<Retained<AnyObject>>) + 'static) {
+        let block = RcBlock::new(move |result: *mut AnyObject, _error: *mut NSError| {
+            // unsafe: WebKit passes null or a valid object; retaining it keeps it alive.
+            done(unsafe { Retained::retain(result) });
+        });
+        // unsafe: runs our own script; the block stays alive until WebKit calls it.
+        unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&block)) };
+    }
+
+    /// Shows a short message at the bottom of the screen for two seconds.
+    fn toast(&self, text: &str) {
+        let iv = self.ivars();
+        iv.toast_label.setStringValue(&NSString::from_str(text));
+        let width = (iv.toast_label.fittingSize().width + 40.0).max(120.0).round();
+        let area = iv.root.bounds().size;
+        iv.toast.setFrame(NSRect::new(
+            NSPoint::new(((area.width - width) / 2.0).round(), 56.0),
+            NSSize::new(width, 36.0),
+        ));
+        iv.toast_label.setFrame(NSRect::new(NSPoint::new(0.0, 9.0), NSSize::new(width, 18.0)));
+        iv.toast.setHidden(false);
+        // unsafe: these NSObject methods exist on every object. The first cancels the
+        // hide scheduled by an earlier toast; the second schedules `hideToast:` in 2 s.
+        unsafe {
+            let _: () = msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self];
+            let _: () = msg_send![self, performSelector: sel!(hideToast:), withObject: None::<&AnyObject>, afterDelay: 2.0f64];
+        }
+    }
+
+    // ---------- bookmarks and downloads ----------
+
+    fn toggle_bookmark(&self) {
+        let iv = self.ivars();
+        let Some(view) = self.page() else { return };
+        let private = iv.current.get().is_some_and(|id| iv.tabs.borrow().iter().any(|t| t.id == id && t.private));
+        let url = url_of(&view);
+        if private {
+            self.toast("Private tabs can't be bookmarked");
+            return;
+        }
+        if url.is_empty() {
+            return;
+        }
+        let added = iv.bookmarks.borrow_mut().toggle(&url, &title_of(&view));
+        self.toast(if added { "Bookmarked · ⌘B to see bookmarks" } else { "Bookmark removed" });
+    }
+
+    fn delete_selected_bookmark(&self) {
+        let iv = self.ivars();
+        let pick = iv.selected.get().and_then(|i| iv.items.borrow().get(i)?.pick.clone());
+        if let Some(Pick::Url(url)) = pick {
+            iv.bookmarks.borrow_mut().remove(&url);
+            self.refresh_list(false);
+        }
+    }
+
+    /// Imports from browser number `which` in `import::detect()`, or from a file the
+    /// person picks when `which` is None.
+    fn import_bookmarks(&self, which: Option<usize>) {
+        let source = match which {
+            Some(i) => import::detect().into_iter().nth(i).map(|f| f.source),
+            None => pick_file(self.mtm()).map(import::Source::Html),
+        };
+        let Some(source) = source else { return };
+        match import::read(&source) {
+            Ok(entries) => {
+                let found = entries.len();
+                let added = self.ivars().bookmarks.borrow_mut().import(entries);
+                self.toast(&match (found, added) {
+                    (0, _) => "No bookmarks found there".to_string(),
+                    (_, 0) => "You already have all of those bookmarks".to_string(),
+                    (_, n) => format!("Imported {n} bookmarks · ⌘B to see them"),
+                });
+            }
+            Err(message) => self.toast(&message),
+        }
+    }
+
+    fn start_download(&self, task: &WKDownload) {
+        // unsafe: the delegate is a weak reference; `self` lives as long as the app.
+        unsafe { task.setDelegate(Some(ProtocolObject::from_ref(self))) };
+        self.ivars().downloads.borrow_mut().insert(
+            0,
+            Download { task: task.retain(), name: String::new(), path: None, state: Cell::new(DownloadState::Running) },
+        );
+        self.toast("Downloading · ⌘⇧J to see downloads");
+    }
+
+    fn download_ended(&self, task: &WKDownload, state: DownloadState) {
+        let downloads = self.ivars().downloads.borrow();
+        let Some(d) = downloads.iter().find(|d| same(&d.task, task)) else { return };
+        d.state.set(state);
+        let text = match state {
+            DownloadState::Done => format!("Downloaded {}", d.name),
+            _ => format!("Download failed: {}", d.name),
+        };
+        drop(downloads);
+        self.toast(&text);
     }
 
     // ---------- home page ----------
@@ -608,9 +1150,13 @@ impl Browser {
         if self.home_on_screen() {
             return;
         }
-        if let Some(old) = self.current_view() {
-            old.removeFromSuperview();
+        if let Some(id) = iv.current.get()
+            && let Some(pos) = self.tab_index(id)
+            && let Some(view) = iv.tabs.borrow()[pos].view.borrow().as_ref()
+        {
+            view.removeFromSuperview();
         }
+        iv.lock_screen.setHidden(true);
         let view = self.make_web_view(&iv.web_config);
         let html = home::html(iv.home_video.borrow().as_deref());
         let base = NSURL::URLWithString(&NSString::from_str(HOME_ORIGIN));
@@ -719,33 +1265,39 @@ impl Browser {
     fn open_bar(&self, mode: Mode) {
         let iv = self.ivars();
         iv.mode.set(mode);
+        let current_url = self.page().map(|v| url_of(&v)).unwrap_or_default();
         let (text, placeholder, symbol) = match mode {
             Mode::NewTab => (String::new(), "Search, enter address, or type / for commands", "magnifyingglass"),
-            Mode::EditUrl => (current_url(self.current_view()), "Search, enter address, or type / for commands", "globe"),
+            Mode::NewPrivate => (String::new(), "Private: search or enter address", "lock"),
+            Mode::EditUrl => (current_url, "Search, enter address, or type / for commands", "globe"),
             Mode::Find => (iv.last_find.borrow().clone(), "Find in page", "text.magnifyingglass"),
             Mode::Switch => (String::new(), "Switch to tab", "square.on.square"),
+            Mode::Palette => (String::new(), "Type an action", "command"),
+            Mode::Bookmarks => (String::new(), "Search bookmarks", "bookmark"),
+            Mode::History => (String::new(), "Search history", "clock"),
+            Mode::Downloads => (String::new(), "Search downloads", "arrow.down.circle"),
+            Mode::Import => (String::new(), "Import bookmarks from", "square.and.arrow.down"),
         };
-        if mode == Mode::NewTab {
+        if matches!(mode, Mode::NewTab | Mode::NewPrivate) {
             self.show_home(); // a new tab starts from the home page
         }
         iv.field.setStringValue(&NSString::from_str(&text));
         iv.field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
         iv.field.setTextColor(Some(&primary()));
         iv.icon.setImage(symbol_image(symbol).as_deref());
-        for row in &iv.rows {
-            row.view.setHidden(true);
-        }
-        self.layout_bar(0);
+        iv.items.borrow_mut().clear();
+        iv.selected.set(None);
+        self.draw_rows();
         iv.bar.setHidden(false);
         // Typing now goes to the field; becoming first responder selects its text,
         // so typing over a URL replaces it.
         iv.window.makeFirstResponder(Some(&*iv.field));
-        if mode == Mode::Switch {
-            self.refresh_switcher(true);
+        if !matches!(mode, Mode::Find | Mode::EditUrl) {
+            self.refresh_list(true);
         }
     }
 
-    /// Sizes the bar for `rows` switcher rows below the text field.
+    /// Sizes the bar for `rows` list rows below the text field.
     fn layout_bar(&self, rows: usize) {
         let iv = self.ivars();
         let area = iv.root.bounds().size;
@@ -771,75 +1323,180 @@ impl Browser {
         iv.divider.setFrame(NSRect::new(NSPoint::new(0.0, field_y), NSSize::new(width, 1.0)));
         for (i, row) in iv.rows.iter().enumerate() {
             let y = field_y - 8.0 - (i as f64 + 1.0) * ROW_HEIGHT;
-            row.view.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(width - 16.0, ROW_HEIGHT)));
             let w = width - 16.0;
-            row.number.setFrame(NSRect::new(NSPoint::new(12.0, 10.0), NSSize::new(22.0, 18.0)));
-            row.host.setFrame(NSRect::new(NSPoint::new(w - 196.0, 10.0), NSSize::new(184.0, 18.0)));
+            row.view.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(w, ROW_HEIGHT)));
+            row.lead.setFrame(NSRect::new(NSPoint::new(12.0, 10.0), NSSize::new(22.0, 18.0)));
+            row.trail.setFrame(NSRect::new(NSPoint::new(w - 196.0, 10.0), NSSize::new(184.0, 18.0)));
             row.title.setFrame(NSRect::new(NSPoint::new(46.0, 9.0), NSSize::new(w - 46.0 - 210.0, 20.0)));
         }
     }
 
-    /// Re-filters the switcher list. `first_open` preselects the previous tab, so
-    /// Cmd+E then Return flips between your last two tabs.
-    fn refresh_switcher(&self, first_open: bool) {
+    /// Rebuilds the bar's list for the current mode and text. `first_open` preselects a
+    /// sensible row: in the switcher, the previous tab, so Cmd+E then Return flips
+    /// between your last two tabs.
+    fn refresh_list(&self, first_open: bool) {
         let iv = self.ivars();
-        let items = self.tab_items();
         let query = iv.field.stringValue().to_string();
-        let results = tabs::filter(&items, &query);
-        let previous = iv.mru.borrow().back(1);
-        let selected = if first_open {
-            let pos = iv.tabs.borrow().iter().position(|t| Some(t.id) == previous);
-            pos.and_then(|p| results.iter().position(|&r| r == p)).unwrap_or(0)
-        } else {
-            0
+        let mode = iv.mode.get();
+        let (items, empty) = match mode {
+            Mode::Switch => (self.tab_list(&query), "No tabs match"),
+            Mode::Palette => (self.action_list(&query), "No action matches"),
+            Mode::Bookmarks => {
+                let list = iv.bookmarks.borrow().list.clone();
+                let empty =
+                    if list.is_empty() { "No bookmarks yet. ⌘D saves the page you're on." } else { "No bookmark matches" };
+                (entry_list(&list, &query, 200), empty)
+            }
+            Mode::History => {
+                let list = iv.history.borrow().list.clone();
+                (entry_list(&list, &query, 200), "No history matches")
+            }
+            Mode::Downloads => (self.download_list(&query), "No downloads yet"),
+            Mode::Import => (import_list(&query), ""),
+            Mode::NewTab | Mode::NewPrivate | Mode::EditUrl if !query.trim().is_empty() => {
+                (self.suggestions(&query), "")
+            }
+            _ => (Vec::new(), ""),
         };
-        *iv.results.borrow_mut() = results;
+        let selected = if items.is_empty() {
+            None
+        } else if mode == Mode::Switch && first_open {
+            let previous = iv.mru.borrow().back(1);
+            Some(items.iter().position(|i| matches!(i.pick, Some(Pick::Tab(t)) if Some(t) == previous)).unwrap_or(0))
+        } else if matches!(mode, Mode::NewTab | Mode::NewPrivate | Mode::EditUrl) {
+            None // Return opens what you typed until you pick a suggestion with ↓
+        } else {
+            Some(0)
+        };
+        let items = if items.is_empty() && !empty.is_empty() {
+            vec![Item { lead: String::new(), title: empty.to_string(), trail: String::new(), pick: None }]
+        } else {
+            items
+        };
+        *iv.items.borrow_mut() = items;
         iv.selected.set(selected);
-        self.draw_rows(&items);
+        self.draw_rows();
     }
 
-    fn tab_items(&self) -> Vec<(String, String)> {
-        self.ivars()
-            .tabs
-            .borrow()
-            .iter()
-            .map(|t| (title(&t.view), current_url(Some(t.view.clone()))))
+    fn tab_list(&self, query: &str) -> Vec<Item> {
+        let tabs = self.ivars().tabs.borrow();
+        let pairs: Vec<(String, String)> = tabs.iter().map(tab_text).collect();
+        tabs::filter(&pairs, query)
+            .into_iter()
+            .map(|i| {
+                let (title, url) = &pairs[i];
+                Item {
+                    lead: (i + 1).to_string(),
+                    title: if title.is_empty() { url.clone() } else { title.clone() },
+                    trail: if tabs[i].private { "Private".into() } else { zoom::site(url).unwrap_or_default() },
+                    pick: Some(Pick::Tab(tabs[i].id)),
+                }
+            })
             .collect()
+    }
+
+    fn action_list(&self, query: &str) -> Vec<Item> {
+        let pairs: Vec<(String, String)> =
+            keys::ACTIONS.iter().map(|a| (a.title.to_string(), a.help.to_string())).collect();
+        tabs::filter(&pairs, query)
+            .into_iter()
+            .filter(|&i| !keys::ACTIONS[i].id.starts_with("tab_") && self.can_run(i))
+            .map(|i| Item {
+                lead: String::new(),
+                title: keys::ACTIONS[i].title.to_string(),
+                trail: self.shortcut(keys::ACTIONS[i].id).map(|s| s.symbols()).unwrap_or_default(),
+                pick: Some(Pick::Action(i)),
+            })
+            .collect()
+    }
+
+    fn download_list(&self, query: &str) -> Vec<Item> {
+        let downloads = self.ivars().downloads.borrow();
+        let pairs: Vec<(String, String)> = downloads.iter().map(|d| (d.name.clone(), String::new())).collect();
+        tabs::filter(&pairs, query)
+            .into_iter()
+            .map(|i| {
+                let d = &downloads[i];
+                // NSProgress: WebKit's live progress for the download, from 0.0 to 1.0.
+                let done = d.task.progress().fractionCompleted();
+                Item {
+                    lead: String::new(),
+                    title: if d.name.is_empty() { "Starting…".into() } else { d.name.clone() },
+                    trail: match d.state.get() {
+                        DownloadState::Running => format!("{}%", (done * 100.0).round()),
+                        DownloadState::Done => "Done".into(),
+                        DownloadState::Failed => "Failed".into(),
+                    },
+                    pick: Some(Pick::Download(i)),
+                }
+            })
+            .collect()
+    }
+
+    /// While typing an address: matching open tabs, then bookmarks, then history.
+    fn suggestions(&self, query: &str) -> Vec<Item> {
+        let iv = self.ivars();
+        let mut items: Vec<Item> = self.tab_list(query).into_iter().take(3).collect();
+        for item in &mut items {
+            item.trail = "Switch to tab".into();
+            item.lead = String::new();
+        }
+        // Pages already open as tabs aren't offered again from bookmarks or history.
+        let mut seen: Vec<String> = iv.tabs.borrow().iter().map(|t| tab_text(t).1).collect();
+        let bookmarks = iv.bookmarks.borrow().list.clone();
+        let history = iv.history.borrow().list.clone();
+        for (list, max) in [(&bookmarks, 3), (&history, ROWS)] {
+            for item in entry_list(list, query, max) {
+                if let Some(Pick::Url(url)) = &item.pick
+                    && !seen.contains(url)
+                    && items.len() < ROWS
+                {
+                    seen.push(url.clone());
+                    items.push(item);
+                }
+            }
+        }
+        items
     }
 
     fn move_selection(&self, delta: isize) {
         let iv = self.ivars();
-        let count = iv.results.borrow().len() as isize;
+        let count = iv.items.borrow().iter().filter(|i| i.pick.is_some()).count() as isize;
         if count == 0 {
             return;
         }
-        iv.selected.set((iv.selected.get() as isize + delta).rem_euclid(count) as usize);
-        self.draw_rows(&self.tab_items());
+        let next = match iv.selected.get() {
+            None if delta > 0 => 0,
+            None => count - 1,
+            Some(s) => (s as isize + delta).rem_euclid(count),
+        };
+        iv.selected.set(Some(next as usize));
+        self.draw_rows();
     }
 
-    fn draw_rows(&self, items: &[(String, String)]) {
+    fn draw_rows(&self) {
         let iv = self.ivars();
-        let results = iv.results.borrow();
+        let items = iv.items.borrow();
         let selected = iv.selected.get();
         // Scroll the 9-row window so the selection is always visible.
-        let start = selected.saturating_sub(ROWS - 1);
-        let current = iv.tabs.borrow().iter().position(|t| Some(t.id) == iv.current.get());
-        self.layout_bar(results.len().min(ROWS));
+        let start = selected.unwrap_or(0).saturating_sub(ROWS - 1);
+        let current = iv.current.get();
+        self.layout_bar(items.len().min(ROWS));
         for (i, row) in iv.rows.iter().enumerate() {
-            let Some(&pos) = results.get(start + i) else {
+            let Some(item) = items.get(start + i) else {
                 row.view.setHidden(true);
                 continue;
             };
-            let (title, url) = &items[pos];
-            let host = zoom::site(url).unwrap_or_default();
-            // The number is the tab's position among all tabs, so it matches Cmd+1…9.
-            row.number.setStringValue(&NSString::from_str(&(pos + 1).to_string()));
-            // The current tab's number is white; the others are grey.
-            let color = if Some(pos) == current { primary() } else { tertiary() };
-            row.number.setTextColor(Some(&color));
-            row.title.setStringValue(&NSString::from_str(if title.is_empty() { url } else { title }));
-            row.host.setStringValue(&NSString::from_str(&host));
-            let highlight = if start + i == selected {
+            row.lead.setStringValue(&NSString::from_str(&item.lead));
+            // In the switcher, the current tab's number is white; the others are grey.
+            let is_current = matches!(item.pick, Some(Pick::Tab(t)) if Some(t) == current);
+            let lead_color = if is_current { primary() } else { tertiary() };
+            row.lead.setTextColor(Some(&lead_color));
+            row.title.setStringValue(&NSString::from_str(&item.title));
+            let title_color = if item.pick.is_some() { primary() } else { secondary() };
+            row.title.setTextColor(Some(&title_color));
+            row.trail.setStringValue(&NSString::from_str(&item.trail));
+            let highlight = if Some(start + i) == selected {
                 NSColor::colorWithWhite_alpha(1.0, 0.12)
             } else {
                 NSColor::clearColor()
@@ -856,56 +1513,104 @@ impl Browser {
         let iv = self.ivars();
         iv.bar.setHidden(true);
         // Cmd+T showed the home page over the current tab; Esc goes back to that tab.
-        if iv.mode.get() == Mode::NewTab
+        if matches!(iv.mode.get(), Mode::NewTab | Mode::NewPrivate)
             && self.home_on_screen()
             && let Some(id) = iv.current.get()
         {
             self.display(id);
         }
-        let front = iv.home.borrow().clone().or_else(|| self.current_view());
-        if let Some(view) = front {
+        let front = iv.home.borrow().clone().or_else(|| self.page());
+        if let Some(view) = front
+            && iv.lock_screen.isHidden()
+        {
             iv.window.makeFirstResponder(Some(&view));
         }
     }
 
-    /// Return pressed in the bar. `new_tab` = Cmd+Return.
-    fn submit(&self, new_tab: bool) {
+    /// Return pressed in the bar. `cmd` = Cmd+Return.
+    fn submit(&self, cmd: bool) {
         let iv = self.ivars();
         let text = iv.field.stringValue().to_string();
-        match iv.mode.get() {
-            Mode::Find => {
-                let shift = NSApplication::sharedApplication(self.mtm())
-                    .currentEvent()
-                    .is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift));
-                self.find(&text, shift); // the bar stays open so Return finds the next match
+        let mode = iv.mode.get();
+        if mode == Mode::Find {
+            let shift = NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift));
+            self.find(&text, shift); // the bar stays open so Return finds the next match
+            return;
+        }
+        let pick = iv.selected.get().and_then(|i| iv.items.borrow().get(i)?.pick.clone());
+        match pick {
+            Some(Pick::Tab(id)) => {
+                iv.bar.setHidden(true);
+                self.show(id);
             }
-            Mode::Switch => {
-                let pos = iv.results.borrow().get(iv.selected.get()).copied();
-                let id = pos.and_then(|p| iv.tabs.borrow().get(p).map(|t| t.id));
-                if let Some(id) = id {
-                    iv.bar.setHidden(true);
-                    self.show(id);
+            Some(Pick::Action(i)) => {
+                self.hide_bar();
+                self.run_action(i);
+            }
+            Some(Pick::Download(i)) => {
+                let path = iv.downloads.borrow().get(i).and_then(|d| d.path.clone());
+                if let Some(path) = path {
+                    self.hide_bar();
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+                    let workspace = NSWorkspace::sharedWorkspace();
+                    if cmd {
+                        workspace.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+                    } else {
+                        workspace.openURL(&url);
+                    }
                 }
             }
-            mode => {
-                let Some(url) = input::resolve(&text, &iv.search, &iv.slash) else { return };
-                // Cmd+L + Return replaces the current page; Cmd+T, or Cmd+Return anywhere,
-                // opens a new tab.
-                iv.bar.setHidden(true);
-                let view = match (mode, self.current_view()) {
-                    (Mode::EditUrl, Some(view)) if !new_tab => view,
-                    _ => self.add_tab(&iv.web_config),
-                };
-                load(&view, &url);
-                iv.window.makeFirstResponder(Some(&view));
+            Some(Pick::Url(url)) => self.open(&url, mode, cmd),
+            Some(Pick::Import(which)) => {
+                self.hide_bar();
+                self.import_bookmarks(which);
             }
+            None if matches!(mode, Mode::NewTab | Mode::NewPrivate | Mode::EditUrl) => {
+                if let Some(url) = input::resolve(&text, &iv.search, &iv.slash) {
+                    self.open(&url, mode, cmd);
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Opens `url`: Cmd+L replaces the current page; everything else (or Cmd+Return)
+    /// opens a new tab, private if the bar was opened with Cmd+Shift+N.
+    fn open(&self, url: &str, mode: Mode, cmd: bool) {
+        let iv = self.ivars();
+        iv.bar.setHidden(true);
+        let view = match (mode, self.page()) {
+            (Mode::EditUrl, Some(view)) if !cmd => view,
+            (Mode::NewPrivate, _) => self.add_tab(&make_config(self.mtm(), true), true),
+            _ => self.add_tab(&iv.web_config, false),
+        };
+        load(&view, url);
+        iv.window.makeFirstResponder(Some(&view));
+    }
+
+    /// Whether this object (or the app, for Quit and Hide) has the action's method.
+    fn can_run(&self, i: usize) -> bool {
+        let selector = selector(keys::ACTIONS[i].selector);
+        // unsafe: respondsToSelector: exists on every Objective-C object.
+        let ours: bool = unsafe { msg_send![self, respondsToSelector: selector] };
+        ours || app_action(keys::ACTIONS[i].selector)
+    }
+
+    fn run_action(&self, i: usize) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        // sendAction:to:from: delivers the action exactly as the menu would. A nil
+        // target sends it to the app, which handles Quit and Hide.
+        let target: Option<&AnyObject> = if app_action(keys::ACTIONS[i].selector) { None } else { Some(self) };
+        // unsafe: the selector names a method the target has (checked by can_run).
+        unsafe { app.sendAction_to_from(selector(keys::ACTIONS[i].selector), target, None) };
     }
 
     fn find(&self, text: &str, backwards: bool) {
         let iv = self.ivars();
         *iv.last_find.borrow_mut() = text.to_string();
-        let Some(view) = self.current_view() else { return };
+        let Some(view) = self.page() else { return };
         if text.is_empty() {
             return;
         }
@@ -931,6 +1636,167 @@ impl Browser {
 }
 
 // ---------- helpers ----------
+
+/// The Objective-C method name for an action, e.g. "newTab:".
+pub fn selector(name: &str) -> Sel {
+    Sel::register(&std::ffi::CString::new(name).expect("selector names have no NUL byte"))
+}
+
+/// Quit and Hide are handled by the app itself, not by Browser.
+pub fn app_action(selector: &str) -> bool {
+    matches!(selector, "terminate:" | "hide:")
+}
+
+/// A tab's title and address, from its live page if loaded, else from what was saved.
+/// A locked private tab hides both.
+fn tab_text(t: &Tab) -> (String, String) {
+    if t.locked.get() {
+        return ("Private tab (locked)".into(), String::new());
+    }
+    match t.view.borrow().as_ref() {
+        Some(v) if !url_of(v).is_empty() => (title_of(v), url_of(v)),
+        _ => (t.title.borrow().clone(), t.url.borrow().clone()),
+    }
+}
+
+/// The browsers found on this Mac, then the exported-file option.
+fn import_list(query: &str) -> Vec<Item> {
+    let found = import::detect();
+    let mut pairs: Vec<(String, String)> = found.iter().map(|f| (f.name.clone(), String::new())).collect();
+    pairs.push(("From a bookmarks file (.html)".into(), "exported safari".into()));
+    tabs::filter(&pairs, query)
+        .into_iter()
+        .map(|i| Item {
+            lead: String::new(),
+            title: pairs[i].0.clone(),
+            trail: if i < found.len() { String::new() } else { "Choose file…".into() },
+            pick: Some(Pick::Import((i < found.len()).then_some(i))),
+        })
+        .collect()
+}
+
+/// The standard macOS "Open" sheet, for an exported bookmarks file.
+fn pick_file(mtm: objc2::MainThreadMarker) -> Option<PathBuf> {
+    let panel = objc2_app_kit::NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setMessage(Some(&NSString::from_str("Choose a bookmarks file exported from another browser")));
+    // runModal waits until the person picks a file or cancels; 1 means "Open".
+    (panel.runModal() == 1).then(|| panel.URL()?.path().map(|p| PathBuf::from(p.to_string())))?
+}
+
+/// Bookmarks or history entries matching `query`, as list rows.
+fn entry_list(list: &[Entry], query: &str, max: usize) -> Vec<Item> {
+    let pairs: Vec<(String, String)> = list.iter().map(|e| (e.title.clone(), e.url.clone())).collect();
+    tabs::filter(&pairs, query)
+        .into_iter()
+        .take(max)
+        .map(|i| Item {
+            lead: String::new(),
+            title: if list[i].title.is_empty() { list[i].url.clone() } else { list[i].title.clone() },
+            trail: zoom::site(&list[i].url).unwrap_or_default(),
+            pick: Some(Pick::Url(list[i].url.clone())),
+        })
+        .collect()
+}
+
+/// A configuration for new web views. Private ones get a "non-persistent" data store:
+/// cookies, storage and cache live only in memory and vanish with the tab.
+fn make_config(mtm: objc2::MainThreadMarker, private: bool) -> Retained<WKWebViewConfiguration> {
+    // unsafe: plain constructors and property setters, marked unsafe by the binding.
+    unsafe {
+        let config = WKWebViewConfiguration::new(mtm);
+        // Sites decide what to serve from the "user agent", the browser's name tag. A bare
+        // WKWebView's tag lacks Safari's version, so some sites treat it as an old or
+        // embedded browser and break (Google sign-in refuses it). Adding Safari's own
+        // version makes them serve exactly what Safari gets.
+        config.setApplicationNameForUserAgent(Some(&NSString::from_str(&safari_user_agent())));
+        if private {
+            config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+        }
+        // Picture in picture is off in WebKit views by default and the switch is private
+        // (Safari uses it). msg_send sends it by name; if a future macOS drops it,
+        // respondsToSelector: is false and we skip it instead of crashing.
+        let prefs = config.preferences();
+        let setter = sel!(_setAllowsPictureInPictureMediaPlayback:);
+        let available: bool = msg_send![&*prefs, respondsToSelector: setter];
+        if available {
+            let _: () = msg_send![&*prefs, _setAllowsPictureInPictureMediaPlayback: true];
+        }
+        config
+    }
+}
+
+fn same(a: &WKDownload, b: &WKDownload) -> bool {
+    std::ptr::eq(a, b)
+}
+
+fn dark() -> Option<Retained<NSAppearance>> {
+    // unsafe: reading an Apple-provided global constant; it always exists.
+    NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua })
+}
+
+/// Dark glass: the macOS blur material used by Spotlight, with a black wash so white
+/// text stays readable over white pages, rounded with the continuous (squircle) curve.
+fn glass_view(mtm: objc2::MainThreadMarker, radius: f64) -> Retained<NSVisualEffectView> {
+    // NSVisualEffectView blurs whatever is behind it (here, the page).
+    let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
+    glass.setMaterial(NSVisualEffectMaterial::HUDWindow); // the darkest system glass
+    glass.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow); // blur our page, not the desktop
+    glass.setState(NSVisualEffectState::Active); // blur even when the window isn't focused
+    // A view's "layer" is its Core Animation drawing surface.
+    glass.setWantsLayer(true);
+    if let Some(layer) = glass.layer() {
+        layer.setCornerRadius(radius);
+        // unsafe: reading an Apple-provided global string constant; it always exists.
+        layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        layer.setMasksToBounds(true);
+        layer.setBorderWidth(1.0);
+        layer.setBorderColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.14).CGColor()));
+    }
+    let tint = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(4000.0, 4000.0)));
+    tint.setWantsLayer(true);
+    if let Some(layer) = tint.layer() {
+        layer.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.42).CGColor()));
+    }
+    glass.addSubview(&tint);
+    glass
+}
+
+/// The black cover over a locked private tab: a lock, a line, and how to open it.
+fn lock_view(mtm: objc2::MainThreadMarker, frame: NSRect) -> Retained<NSView> {
+    let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setBackgroundColor(Some(&NSColor::blackColor().CGColor()));
+    }
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    let (w, h) = (frame.size.width, frame.size.height);
+    let icon = NSImageView::initWithFrame(
+        NSImageView::alloc(mtm),
+        NSRect::new(NSPoint::new((w - 48.0) / 2.0, h / 2.0 + 24.0), NSSize::new(48.0, 48.0)),
+    );
+    let lock = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("lock.fill"), None);
+    // unsafe: reading an Apple-provided global font-weight constant.
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(36.0, unsafe { NSFontWeightRegular });
+    icon.setImage(lock.and_then(|i| i.imageWithSymbolConfiguration(&config)).as_deref());
+    icon.setContentTintColor(Some(&primary()));
+    view.addSubview(&icon);
+    for (text, size, medium, color, y) in [
+        ("Private tab locked", 22.0, true, primary(), h / 2.0 - 16.0),
+        ("Press Return to open it with Touch ID or your password.", 15.0, false, secondary(), h / 2.0 - 44.0),
+    ] {
+        let l = label(mtm, size, medium, &color);
+        l.setStringValue(&NSString::from_str(text));
+        l.setAlignment(NSTextAlignment::Center);
+        l.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, size + 8.0)));
+        view.addSubview(&l);
+    }
+    view.setHidden(true);
+    view
+}
 
 /// The palette: Apple's own label greys on black.
 fn primary() -> Retained<NSColor> {
@@ -964,17 +1830,17 @@ fn make_row(parent: &NSView) -> Row {
         // unsafe: reading an Apple-provided global string constant.
         layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
     }
-    let number = label(mtm, 13.0, true, &tertiary());
-    number.setAlignment(NSTextAlignment::Right);
+    let lead = label(mtm, 13.0, true, &tertiary());
+    lead.setAlignment(NSTextAlignment::Right);
     let title = label(mtm, 15.0, false, &primary());
-    let host = label(mtm, 13.0, false, &secondary());
-    host.setAlignment(NSTextAlignment::Right);
-    view.addSubview(&number);
+    let trail = label(mtm, 13.0, false, &secondary());
+    trail.setAlignment(NSTextAlignment::Right);
+    view.addSubview(&lead);
     view.addSubview(&title);
-    view.addSubview(&host);
+    view.addSubview(&trail);
     view.setHidden(true);
     parent.addSubview(&view);
-    Row { view, number, title, host }
+    Row { view, lead, title, trail }
 }
 
 /// An SF Symbol at the bar's icon size.
@@ -1007,15 +1873,12 @@ fn load(view: &WKWebView, url: &str) {
     }
 }
 
-fn current_url(view: Option<Retained<WKWebView>>) -> String {
+fn url_of(view: &WKWebView) -> String {
     // unsafe: reading the URL property; marked unsafe by the binding, fine on the main thread.
-    view.and_then(|v| unsafe { v.URL() })
-        .and_then(|u| u.absoluteString())
-        .map(|s| s.to_string())
-        .unwrap_or_default()
+    unsafe { view.URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default()
 }
 
-fn title(view: &WKWebView) -> String {
+fn title_of(view: &WKWebView) -> String {
     // unsafe: reading the page title property; marked unsafe by the binding.
     unsafe { view.title() }.map(|s| s.to_string()).unwrap_or_default()
 }

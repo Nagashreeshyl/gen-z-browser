@@ -18,3 +18,5 @@ block2 = "0.6.2"
 # Reads config.toml into a Rust struct. Runs once at startup, so memory cost is tiny.
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+objc2-local-authentication = "0.3.2"
+serde_json = "1.0.157"
