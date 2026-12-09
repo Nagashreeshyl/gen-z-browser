@@ -103,6 +103,15 @@ pub fn set(name: &str, password: Option<&str>) -> Result<(), String> {
     store(&map)
 }
 
+/// Saves many passwords with one read and one write of the file (for imports).
+pub fn set_many(entries: &[(String, String)]) -> Result<(), String> {
+    let mut map = load()?;
+    for (name, password) in entries {
+        map.insert(name.clone(), password.clone());
+    }
+    store(&map)
+}
+
 /// The key WebKit uses to protect encryption keys that sites store (WhatsApp Web does).
 /// WebKit would keep it in the Keychain itself and ask for it after every update, and
 /// again on each read if you click Allow rather than Always Allow. Gen Z hands it over

@@ -189,6 +189,13 @@ fn firefox(path: &Path) -> Result<Vec<Entry>, String> {
 /// An exported bookmarks file's text. Safari exports a .zip; the bookmarks are the
 /// `Bookmarks.html` inside it, read with macOS's own `unzip` tool (no new crate).
 fn file_text(path: &Path) -> Result<String, String> {
+    read_file(path, "bookmarks.html", ".html", "That zip has no bookmarks in it. Export from Safari with File → Export → Browsing Data.")
+}
+
+/// A text file, or the file inside a .zip whose name ends with `want` (else `fallback`).
+/// Safari's File → Export → Browsing Data makes one .zip with Bookmarks.html and,
+/// if you tick it, Passwords.csv.
+pub fn read_file(path: &Path, want: &str, fallback: &str, none: &str) -> Result<String, String> {
     let is_zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if !is_zip {
         return std::fs::read_to_string(path).map_err(|e| denied(&e));
@@ -207,9 +214,9 @@ fn file_text(path: &Path) -> Result<String, String> {
     let names: Vec<&str> = names.lines().filter(|n| !n.starts_with("__MACOSX")).collect();
     let pick = names
         .iter()
-        .find(|n| n.to_lowercase().ends_with("bookmarks.html"))
-        .or_else(|| names.iter().find(|n| n.to_lowercase().ends_with(".html")))
-        .ok_or("That zip has no bookmarks in it. Export from Safari with File → Export → Browsing Data.")?;
+        .find(|n| n.to_lowercase().ends_with(want))
+        .or_else(|| names.iter().find(|n| n.to_lowercase().ends_with(fallback)))
+        .ok_or(none)?;
     // -p prints the one file's contents instead of writing it to disk.
     run(&["-p".as_ref(), path.as_os_str(), pick.as_ref()]).ok_or_else(unreadable)
 }

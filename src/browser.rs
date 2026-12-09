@@ -2689,6 +2689,18 @@ impl Browser {
             "addAccount" => {
                 accounts::add(&text("email"), &text("password")).map(|()| "Account saved. ⌘⇧L on a sign-in page uses it.".into())
             }
+            "importPasswords" => {
+                const ASK: &str = "Choose a password export: Passwords.csv from Apple's Passwords app or Google, or Safari's export .zip";
+                match pick_file(self.mtm(), ASK) {
+                    None => Ok(String::new()),
+                    Some(file) => import::read_file(&file, "passwords.csv", ".csv", "That zip has no passwords in it. In Safari's File → Export → Browsing Data, tick Passwords.")
+                        .and_then(|text| passwords::parse_export(&text))
+                        .and_then(|logins| passwords::import(&logins))
+                        .map(|(added, updated)| format!(
+                            "Imported {added} new and {updated} updated passwords. Now move the exported file to the Bin: it holds your passwords unencrypted."
+                        )),
+                }
+            }
             "deleteAccount" => accounts::remove(&text("email")).map(|()| "Account removed.".into()),
             "deletePassword" => passwords::remove(&passwords::Login { site: text("site"), user: text("user") })
                 .map(|()| "Password removed.".into()),

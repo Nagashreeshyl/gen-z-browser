@@ -91,9 +91,89 @@ fn write(all: &[Login]) -> Result<(), String> {
         .map_err(|e| format!("Couldn't save the password list: {e}"))
 }
 
+/// Splits CSV text into rows of fields: commas between fields, double quotes around
+/// fields that hold commas, quotes ("" inside) or line breaks.
+fn csv(text: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut row, mut field) = (Vec::new(), Vec::new(), String::new());
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            ('"', _) => quoted = !quoted,
+            (',', false) => row.push(std::mem::take(&mut field)),
+            ('\r', false) => {}
+            ('\n', false) => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+/// The logins in a password export: Apple's Passwords app and Safari write
+/// Title,URL,Username,Password,…; Google Password Manager writes name,url,username,
+/// password,…. Columns are found by their header, so either works. Rows without a web
+/// address (Android apps) or without a password are skipped.
+pub fn parse_export(text: &str) -> Result<Vec<(Login, String)>, String> {
+    let rows = csv(text);
+    let header: Vec<String> = rows.first().ok_or("That file is empty")?.iter().map(|h| h.trim().to_lowercase()).collect();
+    let col = |names: &[&str]| header.iter().position(|h| names.contains(&h.as_str()));
+    let (Some(url), Some(user), Some(pass)) = (col(&["url", "website", "login_uri"]), col(&["username", "login_username"]), col(&["password", "login_password"])) else {
+        return Err("That doesn't look like a password export (it needs url, username and password columns)".into());
+    };
+    Ok(rows
+        .iter()
+        .skip(1)
+        .filter_map(|r| {
+            let address = r.get(url)?.trim();
+            let rest = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://"))?;
+            let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?.split(':').next()?;
+            let password = r.get(pass)?;
+            (!host.is_empty() && !password.is_empty())
+                .then(|| (Login { site: site_of(host), user: r.get(user).map_or("", |u| u.trim()).to_string() }, password.clone()))
+        })
+        .collect())
+}
+
+/// Saves imported logins: (how many were new, how many updated a saved one).
+pub fn import(logins: &[(Login, String)]) -> Result<(usize, usize), String> {
+    crate::vault::set_many(&logins.iter().map(|(l, p)| (name(l), p.clone())).collect::<Vec<_>>())?;
+    let mut all = list();
+    let before = all.len();
+    for (login, _) in logins {
+        if !all.contains(login) {
+            all.push(login.clone());
+        }
+    }
+    let added = all.len() - before;
+    write(&all)?;
+    Ok((added, logins.len() - added))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_apple_and_google_exports() {
+        let apple = "\u{feff}Title,URL,Username,Password,Notes,OTPAuth\r\nGitHub,https://github.com/login,me@x.com,\"p,a\"\"ss\",\"two\nlines\",\nApp,,u,p,,\n";
+        let got = parse_export(apple).unwrap();
+        assert_eq!(got, vec![(Login { site: "github.com".into(), user: "me@x.com".into() }, "p,a\"ss".into())]);
+        let google = "name,url,username,password,note\nx.com,https://www.x.com:8443/a?b,bob,pw,\nApp,android://h@com.app/,a,b,\n";
+        let got = parse_export(google).unwrap();
+        assert_eq!(got, vec![(Login { site: "x.com".into(), user: "bob".into() }, "pw".into())]);
+        assert!(parse_export("a,b\n1,2\n").is_err());
+    }
 
     #[test]
     fn sites_match_their_subdomains() {
