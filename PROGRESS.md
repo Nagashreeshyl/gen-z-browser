@@ -181,3 +181,27 @@ Milestone 5 was paused: its started work is saved in `git stash` ("Milestone 5 i
 **Memory cost**
 - No new crates.
 - The home page is one extra WebKit page and video decoder, but only while it's on screen. A YouTube background costs the most, because it loads YouTube's player.
+
+## Packaging: Gen Z.app and a shareable DMG
+
+**Built**
+- `assets/icon/make-icon.swift` draws the logo: a white rounded "Z" on a black glass squircle. Its output is `AppIcon.png`, 1024 px.
+- `scripts/package.sh [--install]`:
+  - builds a universal binary (Apple Silicon and Intel);
+  - assembles `dist/Gen Z.app` with an Info.plist and the `.icns` icon;
+  - signs it ad hoc;
+  - makes `dist/Gen Z.dmg` with an Applications shortcut;
+  - with `--install`, copies the app to /Applications.
+- `dist/` is git-ignored.
+
+**Tested**
+- `lipo -info` shows x86_64 and arm64.
+- `codesign --verify --deep --strict` passes.
+- `hdiutil verify` passes.
+- The DMG is 1.5 MB and the app 2.4 MB.
+- Launching from /Applications opened the home page with the saved video.
+
+**Not tested**
+- Opening the DMG on another Mac. It's signed ad hoc, not with an Apple Developer ID, so another Mac blocks the first open.
+- On macOS 15 or later, the person must try to open it once, then use System Settings → Privacy & Security → Open Anyway. (Right-click → Open works on older macOS.)
+- Removing that warning needs a paid Apple Developer account for signing and notarisation.

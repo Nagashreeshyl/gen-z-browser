@@ -1,0 +1,83 @@
+#!/bin/sh
+# Builds "Gen Z.app" and "Gen Z.dmg" in dist/.
+#   scripts/package.sh            build the app and the DMG
+#   scripts/package.sh --install  also copy the app into /Applications
+#
+# What each step is:
+# - A Mac app is a folder named *.app with a fixed layout: Contents/Info.plist (name,
+#   version, icon), Contents/MacOS/<program>, Contents/Resources/<icon>.icns.
+# - The program is "universal": one file holding both the Apple Silicon and the Intel
+#   build (joined with `lipo`), so the DMG runs on any Mac.
+# - It is signed "ad hoc" (`codesign -s -`): a signature with no Apple developer identity.
+#   Apple Silicon refuses to run unsigned code at all; ad hoc is enough on this Mac,
+#   but other Macs will warn that the developer can't be verified (see README note).
+# - The DMG is a compressed disk image holding the app and a shortcut to Applications,
+#   so the person you share it with drags one onto the other.
+set -eu
+
+cd "$(dirname "$0")/.."
+NAME="Gen Z"
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+DIST=dist
+APP="$DIST/$NAME.app"
+
+echo "Building for Apple Silicon and Intel…"
+cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
+
+echo "Assembling $APP…"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+lipo -create \
+  target/aarch64-apple-darwin/release/genz \
+  target/x86_64-apple-darwin/release/genz \
+  -output "$APP/Contents/MacOS/genz"
+
+# The icon: every size macOS asks for, from the 1024 px master, packed into one .icns.
+ICONSET="$DIST/AppIcon.iconset"
+rm -rf "$ICONSET" && mkdir -p "$ICONSET"
+for s in 16 32 128 256 512; do
+  sips -z $s $s assets/icon/AppIcon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) assets/icon/AppIcon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$ICONSET"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$NAME</string>
+  <key>CFBundleDisplayName</key><string>$NAME</string>
+  <key>CFBundleIdentifier</key><string>local.genz.browser</string>
+  <key>CFBundleExecutable</key><string>genz</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --sign - "$APP"
+
+echo "Making $DIST/$NAME.dmg…"
+STAGE="$DIST/dmg"
+rm -rf "$STAGE" "$DIST/$NAME.dmg"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname "$NAME" -srcfolder "$STAGE" -ov -format UDZO "$DIST/$NAME.dmg" >/dev/null
+rm -rf "$STAGE"
+
+if [ "${1:-}" = "--install" ]; then
+  echo "Installing to /Applications…"
+  rm -rf "/Applications/$NAME.app"
+  cp -R "$APP" "/Applications/"
+fi
+
+echo "Done: $APP and $DIST/$NAME.dmg"
