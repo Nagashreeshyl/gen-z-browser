@@ -427,3 +427,17 @@ The owner tested the installed app and asked for these. ⌘, did nothing in it o
 **Memory**
 - Spaces: less than before, since a space you leave closes all its pages.
 - `portable-pty`: small, with no background work. Each terminal costs one reader thread plus one WebKit page for xterm.js (about 30–50 MB while it's on screen in this space). The binary grows by about 0.5 MB for xterm.js.
+
+## v1.2.0: memory, link hints, pinned tabs, space colours
+
+- **Memory (Milestone 5, restored from the stash):** `memory.rs` reads each WebKit process's footprint with `proc_pid_rusage` (the process ID comes from WebKit's private `_webProcessIdentifier`, behind a respondsToSelector check). A terminal's memory is its shell plus everything under it, found with one `ps` call. A 60-second NSTimer puts tabs to sleep once they've been idle for the set time (5–60 min, default 10), after `BUSY_CHECK_JS` confirms no video is playing and no form text is unsent. Pinned tabs, sites in `never_suspend` and terminals running a program stay awake. Over the limit, a toast warns once until the tab's memory doubles.
+- **⌘⇧M popup:** all spaces' tabs by memory. Return opens a tab (switching space if needed), ⌘Return puts it to sleep, ⌘⌫ closes it, and the first row sleeps all background tabs.
+- **Link hints (`hints.js`):** labels drawn in a closed shadow root; keydown is captured while they're up. Copy mode uses ⌘⌥; instead of the spec's ⌘⇧;, because Shift turns ; into : and the menu shortcut wouldn't match.
+- **⌘⇧C** copies the address; **⌘⇧T** reopens the last of up to 20 closed tabs (never private ones).
+- **Pinned tabs (⌘⌥P):** kept together at the front of the tab list, so ⌘1… and the switcher list them first. The session header is now "current pinned"; old files still read.
+- **Space colours:** a 2-point line at the top and the bar icon in the space's accent (Work blue, Dev green, Personal none).
+- **Bugs fixed:** a new tab now records its address when it starts loading. Before this, a tab that went to sleep or changed space before its first load finished was left blank. The navigation-response handler no longer crashes when WebKit gives it no response.
+- **Tested:** unit tests for the process family, alert rules, idle clamp, session header and whole-number config. Live tests: tabs slept after a short idle time (via `GENZ_IDLE_SECONDS`, test-only), a terminal running `sleep 300` stayed awake, a sleeping tab woke with its page, hints, copy (the clipboard was restored afterwards), reopen, pin, the Work colour, and the Settings rows.
+- **Test safety:** the test helper now refuses to type unless the test copy of Gen Z is running and in front. Earlier, a crash had sent test keystrokes into another app.
+- **Not built (spec):** screenshot previews of sleeping tabs, and back/forward history kept across sleep. ⌘S isn't bound to "Put tab to sleep" (it's in the palette and ⌘⇧M), because sites like Google Docs use ⌘S.
+- **Memory:** one timer firing once a minute. `libc` is already compiled in through other crates.

@@ -2,6 +2,18 @@
 
 Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases), each with its own `Gen-Z.dmg`.
 
+## v1.2.0 (9 December 2026)
+
+- **Memory popup (⌘⇧M).** Every tab and terminal in every space with its memory, heaviest first. Return opens one, ⌘Return puts it to sleep, ⌘⌫ closes it, and the first row puts every background tab to sleep at once.
+- **Auto-sleep.** A background tab you haven't looked at for 10 minutes goes to sleep and gives its memory back; it reloads when you open it. Tabs playing video, tabs with unsent form text, pinned tabs and terminals running a program stay awake. Change the time in Settings → General.
+- **Heavy-tab warning.** A short message when a background tab passes 500 MB (or the limit you pick in Settings).
+- **Link hints (⌘;).** Every link and button on screen gets letters; type them to click. Shift opens a link in a new tab, and ⌘⌥; copies a link instead.
+- **Copy page address (⌘⇧C)** and **reopen closed tab (⌘⇧T)**.
+- **Pinned tabs (⌘⌥P).** First in the switcher and never put to sleep, in each space.
+- **Space colours.** Work shows a thin blue line at the top and Dev a green one, so you always know where you are.
+- Fixed: a tab that went to sleep or changed space before its page finished loading lost its address.
+- Fixed: a rare crash when a page closed while loading.
+
 ## v1.1.0 (9 December 2026)
 
 - **Spaces.** Personal, Work and Dev, each with its own tabs and its own logins, so two accounts of one site can be signed in at once. Ctrl+1, Ctrl+2 and Ctrl+3 switch spaces, ⌘⇧S opens a space picker, and `/s work` in the command bar works too. When you leave a space, its pages close and give their memory back; the tab you were on reloads when you return.

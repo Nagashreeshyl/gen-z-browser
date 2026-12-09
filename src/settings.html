@@ -258,10 +258,19 @@ const sections = {
     const zoom = el("select", {});
     for (const z of [0.75, 0.8, 0.9, 1, 1.1, 1.25]) zoom.append(el("option", { value: z, textContent: Math.round(z * 100) + "%", selected: z === state.zoom }));
     zoom.addEventListener("change", () => send({ do: "zoom", value: Number(zoom.value) }));
+    const idle = el("select", {});
+    for (const m of [5, 10, 15, 30, 60]) idle.append(el("option", { value: m, textContent: m + " minutes", selected: m === state.idle }));
+    idle.addEventListener("change", () => send({ do: "idle", value: Number(idle.value) }));
+    const alert = el("select", {});
+    for (const [mb, label] of [[300, "300 MB"], [500, "500 MB"], [1000, "1 GB"], [2000, "2 GB"], [0, "Never warn"]])
+      alert.append(el("option", { value: mb, textContent: label, selected: mb === state.alert }));
+    alert.addEventListener("change", () => send({ do: "alert", value: Number(alert.value) }));
     return [
       el("h1", { textContent: "General" }),
       row("Search with", "Used for anything typed that isn't an address. A custom engine needs {q} where the search goes.", search, url),
       row("Default page size", "For sites you haven't zoomed with ⌘= or ⌘−.", zoom),
+      row("Put idle tabs to sleep after", "A sleeping tab gives its memory back and reloads when you open it. Pinned tabs and playing videos stay awake.", idle),
+      row("Warn when a tab uses more than", "A short message when a background tab gets heavy. ⌘⇧M shows every tab's memory.", alert),
       row("Home video", state.video || "None. Copy a video link and press ⌘V on the home page.",
         state.video ? button("Remove", { do: "clearVideo" }, "btn danger") : ""),
       row("Welcome tour", "The tour from your first launch.", button("Show tour", { do: "tour" })),

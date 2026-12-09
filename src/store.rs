@@ -160,18 +160,26 @@ fn session_file(space: usize) -> PathBuf {
     dir().join(if space == 0 { "session.tsv".to_string() } else { format!("session-{space}.tsv") })
 }
 
-pub fn save_session(space: usize, tabs: &[Entry], current: usize) {
-    let text = format!("{current}\n{}", tabs.iter().map(line).collect::<String>());
+/// The first line holds the tab on screen and how many tabs at the front are pinned.
+pub fn save_session(space: usize, tabs: &[Entry], current: usize, pinned: usize) {
+    let text = format!("{current} {pinned}\n{}", tabs.iter().map(line).collect::<String>());
     let result = std::fs::create_dir_all(dir()).and_then(|()| std::fs::write(session_file(space), text));
     if let Err(e) = result {
         eprintln!("genz: couldn't save the session: {e}");
     }
 }
 
-pub fn load_session(space: usize) -> (Vec<Entry>, usize) {
+pub fn load_session(space: usize) -> (Vec<Entry>, usize, usize) {
     let text = std::fs::read_to_string(session_file(space)).unwrap_or_default();
     let (first, rest) = text.split_once('\n').unwrap_or(("0", ""));
-    (parse(rest), first.trim().parse().unwrap_or(0))
+    let (current, pinned) = header(first);
+    (parse(rest), current, pinned)
+}
+
+/// "3 1" → (3, 1). Files saved before pinning existed have just "3".
+fn header(line: &str) -> (usize, usize) {
+    let mut numbers = line.split_whitespace().map(|n| n.parse().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
 }
 
 /// The space that was in front when Gen Z last quit.
@@ -200,6 +208,13 @@ pub fn unique_path(folder: &std::path::Path, name: &str, taken: impl Fn(&std::pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_header_reads_old_and_new() {
+        assert_eq!(header("3"), (3, 0));
+        assert_eq!(header("3 1"), (3, 1));
+        assert_eq!(header(""), (0, 0));
+    }
 
     fn e(url: &str) -> Entry {
         Entry { url: url.into(), title: String::new() }

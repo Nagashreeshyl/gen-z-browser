@@ -97,6 +97,9 @@ pub enum Change<'a> {
     /// A top-level setting, e.g. `search = "google"`.
     Text(&'a str, &'a str),
     Number(&'a str, f64),
+    /// A whole number, e.g. `idle_minutes = 10` (written without ".0", which a whole-number
+    /// setting wouldn't read back).
+    Whole(&'a str, i64),
     Bool(&'a str, bool),
     /// A shortcut in `[keys]`: Some(keys) sets it ("" = off), None removes the line
     /// so the default comes back.
@@ -110,6 +113,7 @@ pub fn edit_text(text: &str, change: &Change) -> Result<String, String> {
     match change {
         Change::Text(key, value) => doc[key] = toml_edit::value(*value),
         Change::Number(key, value) => doc[key] = toml_edit::value(*value),
+        Change::Whole(key, value) => doc[key] = toml_edit::value(*value),
         Change::Bool(key, value) => doc[key] = toml_edit::value(*value),
         Change::Key(id, Some(keys)) => {
             // A normal [keys] section, not `keys = { … }` on one line.
@@ -183,5 +187,12 @@ mod tests {
     #[test]
     fn bad_toml_is_an_error() {
         assert!(parse("search = ").is_err());
+    }
+
+    #[test]
+    fn whole_numbers_read_back() {
+        let text = edit_text("", &Change::Whole("idle_minutes", 15)).unwrap();
+        assert_eq!(text.trim(), "idle_minutes = 15");
+        assert_eq!(parse(&text).unwrap().idle_minutes, 15);
     }
 }

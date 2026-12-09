@@ -140,6 +140,7 @@ const READER_JS: &str = include_str!("reader.js");
 const FILL_JS: &str = include_str!("fill.js");
 const CAPTURE_JS: &str = include_str!("capture.js");
 const PIP_JS: &str = include_str!("pip.js");
+const HINTS_JS: &str = include_str!("hints.js");
 /// The terminal page and the xterm.js files it's assembled from (see term_page).
 const TERM_HTML: &str = include_str!("term/term.html");
 const XTERM_JS: &str = include_str!("term/xterm.js");
@@ -152,11 +153,13 @@ const TERM_HOST: &str = "terminal.genz.local";
 /// The spaces, in Ctrl+1, Ctrl+2, Ctrl+3 order. Each has its own tabs and its own
 /// cookies and logins, so you can be signed in to two accounts of one site at once.
 /// The second value names the space's cookie store on disk; the first space uses the
-/// default store, so the logins you had before spaces existed stay in it.
-const SPACES: [(&str, &str); 3] = [
-    ("Personal", ""),
-    ("Work", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A01"),
-    ("Dev", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A02"),
+/// default store, so the logins you had before spaces existed stay in it. The third is
+/// the space's accent (red, green, blue), shown as a thin line at the top and on the
+/// bar's icon; Personal has none, so it stays black and white.
+const SPACES: [(&str, &str, Option<(f64, f64, f64)>); 3] = [
+    ("Personal", "", None),
+    ("Work", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A01", Some((0.39, 0.62, 1.0))),
+    ("Dev", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A02", Some((0.36, 0.82, 0.53))),
 ];
 
 /// A space that isn't in front. Its tabs have no web views, so they use no memory;
@@ -186,6 +189,8 @@ struct Tab {
     seen: Cell<Instant>,
     /// The memory warning was dismissed at this many MB: quiet until it doubles.
     warned_at: Cell<Option<u64>>,
+    /// Pinned tabs come first in the switcher and never go to sleep on their own.
+    pinned: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -280,6 +285,10 @@ pub struct Ivars {
     alert_mb: Cell<Option<u64>>,
     /// Sites never put to sleep.
     never_sleep: Vec<String>,
+    /// A thin line along the top in the space's accent colour (hidden for Personal).
+    space_line: Retained<NSView>,
+    /// Tabs you closed, newest last, for ⌘⇧T.
+    closed: RefCell<Vec<Entry>>,
 }
 
 /// One list row: a rounded highlight with a lead, title and right-hand note.
@@ -407,6 +416,59 @@ define_class!(
                 self.hide_bar();
                 self.show(id);
             }
+        }
+
+        #[unsafe(method(linkHints:))]
+        fn link_hints_action(&self, _sender: Option<&AnyObject>) {
+            self.link_hints("open");
+        }
+
+        #[unsafe(method(linkHintsCopy:))]
+        fn link_hints_copy_action(&self, _sender: Option<&AnyObject>) {
+            self.link_hints("copy");
+        }
+
+        #[unsafe(method(copyURL:))]
+        fn copy_url_action(&self, _sender: Option<&AnyObject>) {
+            let Some(view) = self.page() else { return };
+            let url = url_of(&view);
+            if url.is_empty() || self.is_terminal(&view) {
+                return;
+            }
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            // unsafe: NSPasteboardTypeString is a constant AppKit defines.
+            board.setString_forType(&NSString::from_str(&url), unsafe { NSPasteboardTypeString });
+            self.toast("Address copied");
+        }
+
+        #[unsafe(method(togglePin:))]
+        fn toggle_pin_action(&self, _sender: Option<&AnyObject>) {
+            let iv = self.ivars();
+            let Some(i) = iv.current.get().filter(|_| !self.home_on_screen()).and_then(|id| self.tab_index(id)) else {
+                return;
+            };
+            // Pinned tabs sit together at the front, so they're tabs 1, 2, … in the switcher.
+            let mut tabs = iv.tabs.borrow_mut();
+            let tab = tabs.remove(i);
+            let pin = !tab.pinned.get();
+            tab.pinned.set(pin);
+            let at = tabs.iter().take_while(|t| t.pinned.get()).count();
+            tabs.insert(at, tab);
+            drop(tabs);
+            self.save_session();
+            self.toast(if pin { "Pinned: first in ⌘E, never put to sleep" } else { "Unpinned" });
+        }
+
+        #[unsafe(method(reopenTab:))]
+        fn reopen_tab_action(&self, _sender: Option<&AnyObject>) {
+            let Some(entry) = self.ivars().closed.borrow_mut().pop() else {
+                self.toast("No closed tabs to bring back");
+                return;
+            };
+            self.hide_bar();
+            let id = self.push_tab(None, entry, false);
+            self.show(id); // display() loads it (or starts a terminal in its folder)
         }
 
         #[unsafe(method(showMemory:))]
@@ -840,6 +902,20 @@ impl Browser {
 
         let saved_video = std::fs::read_to_string(home::saved_path()).ok().map(|s| s.trim().to_string());
 
+        // The space colour line, above the pages (added after them).
+        let space_line = {
+            let size = root.bounds().size;
+            let line = NSView::initWithFrame(
+                NSView::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, size.height - 2.0), NSSize::new(size.width, 2.0)),
+            );
+            line.setWantsLayer(true);
+            line.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+            );
+            root.addSubview(&line);
+            line
+        };
         let base = make_config(mtm, false);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             window: window.retain(),
@@ -877,7 +953,7 @@ impl Browser {
             recording: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
-            space_configs: SPACES.iter().map(|(_, id)| space_config(&base, id)).collect(),
+            space_configs: SPACES.iter().map(|(_, id, _)| space_config(&base, id)).collect(),
             web_config: base,
             space: Cell::new(0),
             away: RefCell::new(SPACES.iter().map(|_| Away::default()).collect()),
@@ -891,6 +967,8 @@ impl Browser {
             ),
             alert_mb: Cell::new(cfg.memory_alert.then_some(cfg.memory_alert_mb)),
             never_sleep: cfg.never_suspend.clone(),
+            closed: RefCell::new(Vec::new()),
+            space_line,
             term_config: {
                 // unsafe: a plain constructor and setter. Terminal pages keep nothing on disk.
                 unsafe {
@@ -1100,6 +1178,7 @@ impl Browser {
             term: RefCell::new(None),
             seen: Cell::new(Instant::now()),
             warned_at: Cell::new(None),
+            pinned: Cell::new(false),
         });
         id
     }
@@ -1345,6 +1424,9 @@ impl Browser {
         // Removing the view and dropping the last reference destroys the web view,
         // which ends its page and frees that memory.
         let removed = self.tab_index(id).map(|p| iv.tabs.borrow_mut().remove(p));
+        if let Some(tab) = removed.as_ref() {
+            self.keep_closed(tab);
+        }
         if let Some(view) = removed.as_ref().and_then(|t| t.view.borrow().clone()) {
             view.removeFromSuperview();
         }
@@ -1417,15 +1499,19 @@ impl Browser {
         let current = saved.iter().position(|t| Some(t.id) == iv.current.get()).unwrap_or(0);
         let entries: Vec<Entry> =
             saved.iter().map(|t| Entry { url: t.url.borrow().clone(), title: t.title.borrow().clone() }).collect();
-        store::save_session(iv.space.get(), &entries, current);
+        let pinned = saved.iter().take_while(|t| t.pinned.get()).count();
+        store::save_session(iv.space.get(), &entries, current, pinned);
     }
 
     /// Brings back every space's tabs, unloaded: each loads when you open it.
     fn restore_session(&self) {
         let iv = self.ivars();
         for space in 0..SPACES.len() {
-            let (entries, current) = store::load_session(space);
+            let (entries, current, pinned) = store::load_session(space);
             let ids: Vec<TabId> = entries.into_iter().map(|e| self.push_tab(None, e, false)).collect();
+            for tab in iv.tabs.borrow().iter().take(pinned) {
+                tab.pinned.set(true);
+            }
             // MRU order: the others, then the tab that was on screen last.
             for (i, id) in ids.iter().enumerate() {
                 if i != current {
@@ -1442,6 +1528,48 @@ impl Browser {
         iv.space.set(space);
         let back = std::mem::take(&mut iv.away.borrow_mut()[space]);
         self.put_space(back);
+        self.show_space_colour();
+    }
+
+    /// The space's accent: a thin line at the top of the window and the bar's icon.
+    fn show_space_colour(&self) {
+        let iv = self.ivars();
+        let accent = SPACES[iv.space.get()].2.map(|(r, g, b)| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
+        iv.space_line.setHidden(accent.is_none());
+        if let (Some(color), Some(layer)) = (accent.as_ref(), iv.space_line.layer()) {
+            layer.setBackgroundColor(Some(&color.CGColor()));
+        }
+        iv.icon.setContentTintColor(Some(&accent.unwrap_or_else(secondary)));
+    }
+
+    /// ⌘; (or ⌘⌥; to copy): letter labels on every link on screen.
+    fn link_hints(&self, mode: &str) {
+        let Some(view) = self.page().filter(|v| !self.is_terminal(v)) else { return };
+        self.hide_bar();
+        self.ivars().window.makeFirstResponder(Some(&view)); // the labels' keys go to the page
+        let this = self.retain();
+        self.run_js(&view, &HINTS_JS.replace("__MODE__", mode), move |result| {
+            let result = result.and_then(|r| r.downcast::<NSString>().ok()).map(|s| s.to_string());
+            if result.as_deref() == Some("none") {
+                this.toast("No links on screen");
+            }
+        });
+    }
+
+    /// Remembers a tab you closed, for ⌘⇧T (the last 20; private tabs are never kept).
+    fn keep_closed(&self, tab: &Tab) {
+        if let Some(view) = tab.view.borrow().as_ref() {
+            remember(tab, view);
+        }
+        let url = tab.url.borrow().clone();
+        if tab.private || url.is_empty() {
+            return;
+        }
+        let mut closed = self.ivars().closed.borrow_mut();
+        closed.push(Entry { url, title: tab.title.borrow().clone() });
+        if closed.len() > 20 {
+            closed.remove(0);
+        }
     }
 
     // ---------- memory ----------
@@ -1463,7 +1591,7 @@ impl Browser {
         let visible = self.visible_ids();
         let mut sleepy = Vec::new();
         let mut warn = None;
-        for tab in iv.tabs.borrow().iter().filter(|t| !visible.contains(&t.id)) {
+        for tab in iv.tabs.borrow().iter().filter(|t| !visible.contains(&t.id) && !t.pinned.get()) {
             let idle = tab.seen.get().elapsed() >= iv.idle_limit.get();
             let protected = memory::never_suspend(&tab.url.borrow(), &iv.never_sleep);
             if let Some(term) = tab.term.borrow().as_ref() {
@@ -1575,6 +1703,7 @@ impl Browser {
         }
         if let Some(i) = self.tab_index(id) {
             let tab = iv.tabs.borrow_mut().remove(i);
+            self.keep_closed(&tab);
             if let Some(view) = tab.view.take() {
                 view.removeFromSuperview();
             }
@@ -1642,7 +1771,7 @@ impl Browser {
                 add(tab, space);
             }
         }
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.0));
         let freeable: u64 = rows.iter().filter(|(_, i)| !i.trail.contains("on screen")).map(|(b, _)| b).sum();
         let mut items = vec![Item {
             lead: String::new(),
@@ -1821,6 +1950,7 @@ impl Browser {
         iv.space.set(to);
         store::save_space(to);
         self.put_space(arriving);
+        self.show_space_colour();
         match iv.current.get() {
             Some(id) => self.show(id),
             None => self.show_home(),
@@ -1836,8 +1966,8 @@ impl Browser {
         SPACES
             .iter()
             .enumerate()
-            .filter(|(_, (name, _))| name.to_lowercase().contains(&query))
-            .map(|(i, (name, _))| {
+            .filter(|(_, (name, _, _))| name.to_lowercase().contains(&query))
+            .map(|(i, (name, _, _))| {
                 let count = if i == iv.space.get() { iv.tabs.borrow().len() } else { away[i].tabs.len() };
                 Item {
                     lead: (i + 1).to_string(),
@@ -2207,6 +2337,8 @@ impl Browser {
             "slash": iv.slash,
             "search": cfg.search,
             "zoom": cfg.default_zoom,
+            "idle": iv.idle_limit.get().as_secs() / 60,
+            "alert": iv.alert_mb.get().unwrap_or(0),
             "video": iv.home_video.borrow().clone(),
             "bookmarks": bookmarks,
             "browsers": import::detect().into_iter().map(|f| f.name).collect::<Vec<_>>(),
@@ -2260,6 +2392,18 @@ impl Browser {
                 let value = msg["value"].as_f64().unwrap_or(1.0).clamp(0.5, 3.0);
                 *iv.zooms.borrow_mut() = Zooms::load(value);
                 save(&Change::Number("default_zoom", value)).map(|()| "Page size saved.".into())
+            }
+            "idle" => {
+                let minutes = msg["value"].as_u64().unwrap_or(10).clamp(5, 60);
+                iv.idle_limit.set(memory::idle_limit(minutes));
+                save(&Change::Whole("idle_minutes", minutes as i64)).map(|()| "Saved.".into())
+            }
+            "alert" => {
+                let mb = msg["value"].as_u64().unwrap_or(0);
+                iv.alert_mb.set((mb > 0).then_some(mb));
+                save(&Change::Bool("memory_alert", mb > 0))
+                    .and_then(|()| if mb > 0 { save(&Change::Whole("memory_alert_mb", mb as i64)) } else { Ok(()) })
+                    .map(|()| "Saved.".into())
             }
             "clearVideo" => {
                 let _ = std::fs::remove_file(home::saved_path());
@@ -2537,7 +2681,9 @@ impl Browser {
             Mode::Spaces => (String::new(), "Go to space", "square.stack.3d.up"),
             Mode::Memory => (String::new(), "", "memorychip"),
         };
-        let placeholder = if mode == Mode::Memory {
+        let placeholder = if mode == Mode::NewTab && iv.space.get() != 0 {
+            format!("{} space: search, enter address, or type /", SPACES[iv.space.get()].0)
+        } else if mode == Mode::Memory {
             format!("Gen Z uses {}. ⌘Return sleeps, ⌘⌫ closes", memory::format(self.total_memory()))
         } else {
             placeholder.to_string()
@@ -2703,7 +2849,9 @@ impl Browser {
                 Item {
                     lead: (i + 1).to_string(),
                     title: if title.is_empty() { url.clone() } else { title.clone() },
-                    trail: if tabs[i].private {
+                    trail: if tabs[i].pinned.get() {
+                        "Pinned".into()
+                    } else if tabs[i].private {
                         "Private".into()
                     } else if terminal::folder_of(url).is_some() {
                         "Terminal".into()
@@ -2986,7 +3134,7 @@ impl Browser {
             None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim() == "/t" => self.new_terminal(),
             None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim_start().starts_with("/s ") => {
                 let name = text.trim_start()[3..].trim().to_lowercase();
-                match SPACES.iter().position(|(n, _)| n.to_lowercase().starts_with(&name)) {
+                match SPACES.iter().position(|(n, _, _)| n.to_lowercase().starts_with(&name)) {
                     Some(i) if !name.is_empty() => self.switch_space(i),
                     _ => self.toast("No space has that name: try Personal, Work or Dev"),
                 }
