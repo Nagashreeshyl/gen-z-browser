@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings</title>
+<meta name="description" content="Gen Z Browser settings: a guide, shortcuts, search, bookmarks and privacy.">
+<style>
+/* Hallmark · custom (pinned by owner: Apple glass, black, white and grey) · shape: app screen · posture: restrained · surface: absolute (settings over the frosted page) · signature: shortcuts drawn as keycaps you click and re-press */
+/* critique: a sidebar and one section at a time; every row is a label, one line of help and one control; no cards inside the panel */
+/* Hallmark · waive 7b · owner pinned pure black · black and white only, matching the home page */
+:root {
+  --ink: #000;
+  --paper: #f5f5f7;
+  --mute: #a1a1a6;
+  --faint: #8e8e93;
+  --panel: rgb(0 0 0 / 0.42);
+  --hairline: rgb(255 255 255 / 0.12);
+  --cap: rgb(255 255 255 / 0.10);
+  --cap-edge: rgb(255 255 255 / 0.22);
+  --cap-hover: rgb(255 255 255 / 0.16);
+  --warn: #ff9f0a;
+  --white: #fff;
+  --focus: #f5f5f7;
+  --font-ui: -apple-system, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", monospace;
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  color: var(--paper);
+  font: 15px/1.45 var(--font-ui);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection { background: var(--paper); color: var(--ink); }
+
+main {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 40px;
+  box-sizing: border-box;
+}
+
+.window {
+  width: min(960px, 100%);
+  height: min(680px, 100%);
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 28px;
+  overflow: hidden;
+}
+
+nav {
+  padding: 28px 12px;
+  border-right: 1px solid var(--hairline);
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+
+nav .title { margin: 0 12px 16px; font-size: 20px; font-weight: 700; }
+
+nav button {
+  font: 500 15px/1 var(--font-ui);
+  color: var(--mute);
+  background: transparent;
+  border: 0;
+  border-radius: 10px;
+  padding: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+nav button:hover { color: var(--paper); }
+nav button[aria-current="true"] { color: var(--paper); background: var(--cap); }
+
+.content { overflow-y: auto; padding: 32px 40px 48px; }
+section { display: none; }
+section.is-on { display: block; }
+
+h1 { margin: 0 0 8px; font-size: 26px; line-height: 1.2; font-weight: 700; text-wrap: balance; overflow-wrap: break-word; min-width: 0; }
+h2 { margin: 32px 0 8px; font-size: 17px; font-weight: 600; }
+p { margin: 0 0 12px; color: var(--mute); max-width: 60ch; }
+code { font: 14px var(--font-mono); color: var(--paper); }
+pre { font: 13px/1.5 var(--font-mono); color: var(--paper); background: var(--cap); border-radius: 12px; padding: 16px; overflow-x: auto; }
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 16px;
+  align-items: center;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.row .name { color: var(--paper); }
+.row .help { font-size: 13px; color: var(--mute); }
+.controls { display: flex; gap: 8px; align-items: center; }
+
+button.btn, kbd.cap, select, input[type="text"] {
+  font: 500 14px/1 var(--font-ui);
+  color: var(--paper);
+  background: var(--cap);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+button.btn { cursor: pointer; }
+button.btn:hover { background: var(--cap-hover); }
+button.btn:active, nav button:active, kbd.cap:active { background: var(--cap-edge); }
+button.danger { color: var(--paper); border-color: var(--cap-edge); }
+kbd.cap { font-weight: 600; min-width: 48px; text-align: center; cursor: pointer; border-color: var(--cap-edge); }
+kbd.cap.is-recording { background: var(--paper); color: var(--ink); }
+kbd.cap.is-off { color: var(--faint); }
+.clash { color: var(--warn); font-size: 13px; }
+input[type="text"] { width: 320px; font-weight: 400; }
+select { padding-right: 28px; }
+
+button:focus-visible, kbd:focus-visible, select:focus-visible, input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.status { margin-top: 12px; min-height: 20px; color: var(--paper); font-size: 14px; }
+.empty { color: var(--faint); padding: 12px 0; }
+.guide-keys { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; align-items: baseline; margin-bottom: 8px; }
+.guide-keys kbd { font: 600 13px/1 var(--font-ui); padding: 8px; border-radius: 8px; background: var(--cap); border: 1px solid var(--cap-edge); justify-self: start; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none; animation: none; }
+}
+</style>
+</head>
+<body>
+<main>
+  <div class="window">
+    <nav aria-label="Settings sections">
+      <p class="title">Settings</p>
+    </nav>
+    <div class="content" id="content"></div>
+  </div>
+</main>
+<script>
+// The app fills this in, and sends a fresh copy through genzState() after each change.
+let state = __GENZ_DATA__;
+let open = state.section || "guide";
+let recording = null;
+
+// The only way this page talks to the app: a message handler the app adds for this
+// page alone, and only while it's on screen.
+const send = (message) => window.webkit.messageHandlers.genz.postMessage(JSON.stringify(message));
+
+const el = (tag, props = {}, ...children) => {
+  const node = document.createElement(tag);
+  Object.assign(node, props);
+  for (const c of children) node.append(c);
+  return node;
+};
+const button = (text, message, cls = "btn") => {
+  const b = el("button", { type: "button", className: cls, textContent: text });
+  b.addEventListener("click", () => send(message));
+  return b;
+};
+// Clearing can't be undone, so these buttons ask for a second click.
+const sure = (text, message) => {
+  const b = el("button", { type: "button", className: "btn danger", textContent: text });
+  b.addEventListener("click", () => {
+    if (b.dataset.armed) send(message);
+    else { b.dataset.armed = "1"; b.textContent = "Click again to clear"; }
+  });
+  return b;
+};
+const row = (name, help, ...controls) =>
+  el("div", { className: "row" },
+    el("div", {}, el("div", { className: "name", textContent: name }), help ? el("div", { className: "help", textContent: help }) : ""),
+    el("div", { className: "controls" }, ...controls));
+
+const sections = {
+  guide: ["Guide", () => {
+    const out = [
+      el("h1", { textContent: "How to use Gen Z" }),
+      el("p", { textContent: "Gen Z shows nothing but the page. Everything happens from the keyboard, and every shortcut below can be changed in Shortcuts." }),
+      el("h2", { textContent: "The command bar" }),
+      el("p", { textContent: "Press ⌘T and type. An address opens the site, anything else searches. Pages you've visited and bookmarked appear as you type: ↓ picks one. ⌘Return opens in a new tab from ⌘L." }),
+      el("h2", { textContent: "Slash commands" }),
+      el("p", { textContent: "Start with a slash to search a site directly. Add your own in config.toml under [slash]." }),
+    ];
+    const slash = el("div", { className: "guide-keys" });
+    for (const [name, url] of Object.entries(state.slash)) {
+      slash.append(el("kbd", { textContent: "/" + name }), el("span", { textContent: url.replace("{q}", "…") }));
+    }
+    out.push(slash);
+    let group = "";
+    for (const a of state.actions) {
+      if (a.group !== group) {
+        group = a.group;
+        out.push(el("h2", { textContent: group }));
+      }
+      if (!a.help) continue;
+      out.push(el("div", { className: "guide-keys" }, el("kbd", { textContent: a.keys || "Off" }), el("span", { textContent: `${a.title}: ${a.help}` })));
+    }
+    out.push(el("h2", { textContent: "From any app" }),
+      el("div", { className: "guide-keys" }, el("kbd", { textContent: state.global || "Off" }), el("span", { textContent: "Brings Gen Z up with the command bar open. Press again to hide it." })),
+      el("h2", { textContent: "Home video" }),
+      el("p", { textContent: "Copy a YouTube link, a video file link, or a wallpaper page (such as moewalls.com), then press ⌘V on the home page." }),
+      el("h2", { textContent: "Switching apps" }),
+      el("p", { textContent: "The Dock appears when the pointer touches the bottom edge, the menu bar at the top edge. ⌘Tab and ⌘H work as in any app." }));
+    return out;
+  }],
+  shortcuts: ["Shortcuts", () => {
+    const out = [
+      el("h1", { textContent: "Shortcuts" }),
+      el("p", { textContent: "Click a shortcut, then press the new keys. Use ⌘ or ⌃ with a key, so typing in web pages is never caught. Esc cancels." }),
+    ];
+    const clash = new Map();
+    for (const [a, b] of state.conflicts) { clash.set(a, b); clash.set(b, a); }
+    const title = (id) => (state.actions.find((x) => x.id === id) || { title: id }).title;
+    const cap = (id, keys) => {
+      const k = el("kbd", { className: "cap", textContent: recording === id ? "Press keys…" : keys || "Off", tabIndex: 0 });
+      if (recording === id) k.classList.add("is-recording");
+      if (!keys && recording !== id) k.classList.add("is-off");
+      const start = () => { recording = id; send({ do: "record", id }); render(); };
+      k.addEventListener("click", start);
+      k.addEventListener("keydown", (e) => { if (e.key === "Enter") start(); });
+      return k;
+    };
+    let group = "";
+    for (const a of state.actions) {
+      if (a.group !== group) { group = a.group; out.push(el("h2", { textContent: group })); }
+      const note = clash.has(a.id) ? el("span", { className: "clash", textContent: "Same as " + title(clash.get(a.id)) }) : "";
+      out.push(row(a.title, a.custom ? "Default " + (a.default || "none") : "", note, cap(a.id, a.keys),
+        button("Off", { do: "key", id: a.id, keys: "" }), button("Reset", { do: "key", id: a.id, keys: null })));
+    }
+    out.push(el("h2", { textContent: "From any app" }),
+      row("Bring up Gen Z", "Works even when another app is in front.", cap("global", state.global),
+        button("Off", { do: "key", id: "global", keys: "" }), button("Reset", { do: "key", id: "global", keys: null })));
+    out.push(el("p", { className: "status", id: "status", textContent: state.message || "" }));
+    return out;
+  }],
+  general: ["General", () => {
+    const search = el("select", {});
+    const engines = [["duckduckgo", "DuckDuckGo"], ["google", "Google"]];
+    const custom = !engines.some(([v]) => v === state.search);
+    for (const [v, label] of engines) search.append(el("option", { value: v, textContent: label, selected: v === state.search }));
+    search.append(el("option", { value: "custom", textContent: "Custom…", selected: custom }));
+    const url = el("input", { type: "text", value: custom ? state.search : "", placeholder: "https://example.com/search?q={q}" });
+    url.hidden = !custom;
+    search.addEventListener("change", () => {
+      url.hidden = search.value !== "custom";
+      if (search.value !== "custom") send({ do: "search", value: search.value }); else url.focus();
+    });
+    url.addEventListener("change", () => url.value.includes("{q}") && send({ do: "search", value: url.value }));
+    const zoom = el("select", {});
+    for (const z of [0.75, 0.8, 0.9, 1, 1.1, 1.25]) zoom.append(el("option", { value: z, textContent: Math.round(z * 100) + "%", selected: z === state.zoom }));
+    zoom.addEventListener("change", () => send({ do: "zoom", value: Number(zoom.value) }));
+    return [
+      el("h1", { textContent: "General" }),
+      row("Search with", "Used for anything typed that isn't an address. A custom engine needs {q} where the search goes.", search, url),
+      row("Default page size", "For sites you haven't zoomed with ⌘= or ⌘−.", zoom),
+      row("Home video", state.video || "None. Copy a video link and press ⌘V on the home page.",
+        state.video ? button("Remove", { do: "clearVideo" }, "btn danger") : ""),
+      row("Welcome tour", "The tour from your first launch.", button("Show tour", { do: "tour" })),
+      el("p", { className: "status", textContent: state.message || "" }),
+    ];
+  }],
+  bookmarks: ["Bookmarks", () => {
+    const out = [
+      el("h1", { textContent: "Bookmarks" }),
+      el("p", { textContent: "⌘D saves the page you're on, ⌘B searches your bookmarks." }),
+      el("h2", { textContent: "Import" }),
+    ];
+    const imports = el("div", { className: "controls" });
+    state.browsers.forEach((name, index) => imports.append(button(name, { do: "import", index })));
+    imports.append(button("From a file (.html)…", { do: "import" }));
+    out.push(imports, el("p", { className: "status", textContent: state.message || "" }));
+    out.push(el("h2", { textContent: `Saved (${state.bookmarks.length})` }));
+    if (!state.bookmarks.length) out.push(el("p", { className: "empty", textContent: "No bookmarks yet." }));
+    for (const b of state.bookmarks) out.push(row(b.title || b.url, b.url, button("Delete", { do: "deleteBookmark", url: b.url })));
+    return out;
+  }],
+  privacy: ["Privacy", () => [
+    el("h1", { textContent: "Privacy" }),
+    el("p", { textContent: "Private tabs (⌘⇧N) never save history or cookies, and lock with Touch ID when you leave them." }),
+    row("History", state.history === 1 ? "1 page remembered." : `${state.history} pages remembered.`, sure("Clear history", { do: "clearHistory" })),
+    row("Cookies and website data", "Signs you out of every site and clears their saved data and cache.", sure("Clear website data", { do: "clearData" })),
+    el("p", { className: "status", textContent: state.message || "" }),
+  ]],
+};
+
+const nav = document.querySelector("nav");
+const content = document.getElementById("content");
+const navButtons = Object.entries(sections).map(([id, [label]]) => {
+  const b = el("button", { type: "button", textContent: label });
+  b.addEventListener("click", () => { open = id; state.message = ""; render(); });
+  nav.append(b);
+  return [id, b];
+});
+
+function render() {
+  for (const [id, b] of navButtons) b.setAttribute("aria-current", String(id === open));
+  const scroll = content.scrollTop;
+  content.replaceChildren(el("section", { className: "is-on" }, ...sections[open][1]()));
+  content.scrollTop = scroll;
+}
+
+// The app calls this after every change, with the new settings.
+window.genzState = (next) => { state = next; recording = null; render(); };
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !recording) send({ do: "close" });
+});
+render();
+</script>
+</body>
+</html>

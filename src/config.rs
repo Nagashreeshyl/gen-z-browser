@@ -78,8 +78,67 @@ fn parse(text: &str) -> Result<Config, toml::de::Error> {
     toml::from_str(text)
 }
 
+/// A change Settings makes to config.toml.
+pub enum Change<'a> {
+    /// A top-level setting, e.g. `search = "google"`.
+    Text(&'a str, &'a str),
+    Number(&'a str, f64),
+    /// A shortcut in `[keys]`: Some(keys) sets it ("" = off), None removes the line
+    /// so the default comes back.
+    Key(&'a str, Option<&'a str>),
+}
+
+/// Applies `change` to the file's text. toml_edit keeps everything else exactly as
+/// written, comments and blank lines included, so hand edits survive Settings.
+pub fn edit_text(text: &str, change: &Change) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("config.toml has a mistake: {e}"))?;
+    match change {
+        Change::Text(key, value) => doc[key] = toml_edit::value(*value),
+        Change::Number(key, value) => doc[key] = toml_edit::value(*value),
+        Change::Key(id, Some(keys)) => {
+            // A normal [keys] section, not `keys = { … }` on one line.
+            if doc.get("keys").is_none() {
+                doc["keys"] = toml_edit::table();
+            }
+            doc["keys"][id] = toml_edit::value(*keys);
+        }
+        Change::Key(id, None) => {
+            if let Some(table) = doc.get_mut("keys").and_then(|t| t.as_table_like_mut()) {
+                table.remove(id);
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Saves one change to ~/.config/genz/config.toml (creating it if needed).
+pub fn save(change: &Change) -> Result<(), String> {
+    let path = path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = edit_text(&text, change)?;
+    std::fs::create_dir_all(path.parent().unwrap_or(&path))
+        .and_then(|()| std::fs::write(&path, new))
+        .map_err(|e| format!("Couldn't save settings: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edits_keep_comments_and_other_settings() {
+        let text = "# my search\nsearch = \"google\"\n\n[slash]\nw = \"https://w/{q}\"\n";
+        let out = edit_text(text, &Change::Key("bookmarks", Some("cmd+shift+b"))).unwrap();
+        assert!(out.contains("# my search") && out.contains("w = "));
+        assert_eq!(parse(&out).unwrap().keys["bookmarks"], "cmd+shift+b");
+        assert!(out.contains("[keys]"));
+        let out = edit_text(&out, &Change::Key("bookmarks", None)).unwrap();
+        assert!(!parse(&out).unwrap().keys.contains_key("bookmarks"));
+        let out = edit_text(&out, &Change::Text("search", "duckduckgo")).unwrap();
+        assert!(out.contains("# my search") && parse(&out).unwrap().search == "duckduckgo");
+        let out = edit_text("", &Change::Number("default_zoom", 0.9)).unwrap();
+        assert_eq!(parse(&out).unwrap().default_zoom, 0.9);
+        assert!(edit_text("search = ", &Change::Number("x", 1.0)).is_err());
+    }
+
     use super::*;
 
     #[test]

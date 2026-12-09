@@ -141,7 +141,6 @@ impl History {
         }
     }
 
-    #[allow(dead_code)] // used by Settings → Privacy, built next
     pub fn clear(&mut self) {
         self.list.clear();
         let _ = std::fs::remove_file(&self.path);

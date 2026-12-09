@@ -302,3 +302,28 @@ The owner asked for these, plus picks from my recommended list.
 
 **Memory cost**
 - The tour's web view and its blur exist only while it's on screen, and are destroyed when it closes.
+
+## Settings (⌘,)
+
+**Built**
+- `src/settings.html` opens full screen over frosted glass, on the same guarded bridge as the tour.
+- Sections:
+  - **Guide**: the command bar, slash commands, every shortcut with its help, the global key, home video and app switching. Built from the keys table, so it's always current.
+  - **Shortcuts**: click a keycap and press new keys; it's recorded natively through the key monitor. Off and Reset buttons, "Same as …" warnings when two actions share keys, and the global hotkey too. Changes apply at once: the menu is rebuilt and the hotkey re-registered.
+  - **General**: search engine (DuckDuckGo, Google, or custom with `{q}`), default page size, remove home video, replay the tour.
+  - **Bookmarks**: import buttons, the list, delete.
+  - **Privacy**: clear history and clear website data, each needing a second click.
+- Settings writes `config.toml` with `toml_edit`, so hand-written comments and settings survive.
+
+**Tested**
+- `cargo test`: 36 tests; the new one checks that edits keep comments and that `[keys]` set and reset work.
+- Live:
+  - every section rendered;
+  - ⌘⇧E recorded for Switch tab, then pressing ⌘⇧E opened the switcher;
+  - Reset removed the setting;
+  - the search engine changed while the comment was kept;
+  - clear history with two clicks.
+
+**Memory cost**
+- `toml_edit` runs only when saving.
+- The page's web view exists only while Settings is open.

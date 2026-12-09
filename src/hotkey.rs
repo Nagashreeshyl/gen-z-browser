@@ -112,10 +112,18 @@ pub fn current() -> Option<Shortcut> {
     KEYS.with_borrow(Clone::clone)
 }
 
+/// The key at a physical key code, as a shortcut key (the reverse of `key_code`).
+pub fn key_for(code: u16) -> Option<&'static str> {
+    MAP.iter().find(|(_, c)| *c == code as u32).map(|(k, _)| *k)
+}
+
 /// The physical key code for a key, on the US layout's positions (Carbon hotkeys name
 /// keys by position, not by the letter printed on them).
 fn key_code(key: &str) -> Option<u32> {
-    const MAP: &[(&str, u32)] = &[
+    MAP.iter().find(|(k, _)| *k == key).map(|(_, c)| *c)
+}
+
+const MAP: &[(&str, u32)] = &[
         ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8),
         ("v", 9), ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17),
         ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("6", 22), ("5", 23), ("=", 24), ("9", 25),
@@ -127,8 +135,6 @@ fn key_code(key: &str) -> Option<u32> {
         ("\u{F708}", 96), ("\u{F709}", 97), ("\u{F70A}", 98), ("\u{F70B}", 100), ("\u{F70C}", 101),
         ("\u{F70D}", 109), ("\u{F70E}", 103), ("\u{F70F}", 111),
     ];
-    MAP.iter().find(|(k, _)| *k == key).map(|(_, c)| *c)
-}
 
 #[cfg(test)]
 mod tests {
@@ -140,5 +146,6 @@ mod tests {
         assert_eq!(key_code(&s.key), Some(49));
         assert_eq!(key_code(&Shortcut::parse("cmd+f12").unwrap().key), Some(111));
         assert_eq!(key_code("€"), None);
+        assert_eq!(key_for(45), Some("n"));
     }
 }

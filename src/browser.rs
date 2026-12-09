@@ -110,6 +110,7 @@ const HOME_ORIGIN: &str = "https://home.genz.local/";
 /// this address, loaded by us, may send messages to the app.
 const PANEL_HOST: &str = "app.genz.local";
 const WELCOME_HTML: &str = include_str!("welcome.html");
+const SETTINGS_HTML: &str = include_str!("settings.html");
 const READER_JS: &str = include_str!("reader.js");
 const PIP_JS: &str = include_str!("pip.js");
 
@@ -173,7 +174,7 @@ pub struct Ivars {
     mode: Cell<Mode>,
     /// Text last searched with Cmd+F, kept so Cmd+F again starts from it.
     last_find: RefCell<String>,
-    search: String,
+    search: RefCell<String>,
     /// Slash commands: name → URL template with `{q}`.
     slash: BTreeMap<String, String>,
     bindings: RefCell<BTreeMap<&'static str, Option<Shortcut>>>,
@@ -189,6 +190,8 @@ pub struct Ivars {
     /// The full-screen page on top (welcome tour or settings): the frosted glass behind
     /// it, and its web view. Both exist only while it's open.
     panel: RefCell<Option<(Retained<NSVisualEffectView>, Retained<WKWebView>)>>,
+    /// Settings is waiting for new keys for this action ("global" = the global hotkey).
+    recording: RefCell<Option<String>>,
     /// Fetches wallpaper pages to find their video. Its callbacks run on the main thread.
     session: Retained<NSURLSession>,
     /// One configuration shared by all normal tabs, so they share cookies and logins.
@@ -263,6 +266,11 @@ define_class!(
         #[unsafe(method(showDownloads:))]
         fn downloads_action(&self, _sender: Option<&AnyObject>) {
             self.open_bar(Mode::Downloads);
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn settings_action(&self, _sender: Option<&AnyObject>) {
+            self.show_settings();
         }
 
         #[unsafe(method(showTour:))]
@@ -663,7 +671,7 @@ impl Browser {
             selected: Cell::new(None),
             mode: Cell::new(Mode::NewTab),
             last_find: RefCell::new(String::new()),
-            search: input::search_template(&cfg.search).to_string(),
+            search: RefCell::new(input::search_template(&cfg.search).to_string()),
             slash: cfg.slash_commands(),
             bindings: RefCell::new(keys::bindings(&cfg.keys)),
             bookmarks: RefCell::new(Bookmarks::load()),
@@ -672,6 +680,7 @@ impl Browser {
             home: RefCell::new(None),
             home_video: RefCell::new(saved_video.filter(|s| !s.is_empty())),
             panel: RefCell::new(None),
+            recording: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
             web_config: make_config(mtm, false),
@@ -728,7 +737,10 @@ impl Browser {
             // While the tour or settings is open, keys belong to that page.
             let bar_hidden = iv.bar.isHidden() && iv.panel.borrow().is_none();
             let key_down = e.r#type() == NSEventType::KeyDown;
-            if key_down && ctrl && e.keyCode() == KEY_TAB {
+            if key_down && iv.recording.borrow().is_some() {
+                browser.recorded(e);
+                std::ptr::null_mut()
+            } else if key_down && ctrl && e.keyCode() == KEY_TAB {
                 browser.cycle_step(flags.contains(NSEventModifierFlags::Shift));
                 std::ptr::null_mut()
             } else if key_down
@@ -1172,6 +1184,9 @@ impl Browser {
         iv.bar.setHidden(true);
         let mtm = self.mtm();
         let config = make_config(mtm, false);
+        // Tab moves through every button and field, not only text fields.
+        // unsafe: a plain property setter.
+        unsafe { config.preferences().setTabFocusesLinks(true) };
         // unsafe: registers `self` for messages named "genz" from pages in this view.
         // WebKit keeps a strong reference to the handler; Browser lives forever anyway.
         unsafe {
@@ -1204,6 +1219,7 @@ impl Browser {
 
     fn close_panel(&self) {
         let iv = self.ivars();
+        iv.recording.borrow_mut().take();
         let Some((glass, view)) = iv.panel.borrow_mut().take() else { return };
         // unsafe: removes the handler we added, so the page can't keep the app alive.
         unsafe {
@@ -1260,13 +1276,198 @@ impl Browser {
                 let which = msg["index"].as_u64().map(|n| n as usize);
                 let reply = self.import_from(which).unwrap_or_default();
                 if let Some(view) = view {
-                    let script = format!("window.genzImported({})", home::js_string(&reply));
+                    // The tour shows the result with genzImported; Settings redraws.
+                    let script = format!(
+                        "window.genzImported ? genzImported({0}) : genzState({1})",
+                        home::js_string(&reply),
+                        self.settings_state(&reply)
+                    );
                     // unsafe: runs our own script in our own page.
                     unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
                 }
             }
-            _ => {}
+            Some(other) => {
+                let reply = self.settings_change(other, &msg);
+                self.push_state(&reply);
+            }
+            None => {}
         }
+    }
+
+    // ---------- settings ----------
+
+    fn show_settings(&self) {
+        let html = SETTINGS_HTML.replace("__GENZ_DATA__", &self.settings_state(""));
+        self.show_panel(&html);
+    }
+
+    /// Everything the settings page shows, as JSON (safe to embed in a <script>).
+    fn settings_state(&self, message: &str) -> String {
+        let iv = self.ivars();
+        let cfg = crate::config::load();
+        let bindings = iv.bindings.borrow();
+        let actions: Vec<serde_json::Value> = keys::ACTIONS
+            .iter()
+            .map(|a| {
+                let keys = bindings.get(a.id).cloned().flatten().map(|s| s.symbols()).unwrap_or_default();
+                let default = Shortcut::parse(a.default).map(|s| s.symbols()).unwrap_or_default();
+                serde_json::json!({ "id": a.id, "title": a.title, "group": a.group, "help": a.help,
+                    "keys": keys, "default": default, "custom": cfg.keys.contains_key(a.id) })
+            })
+            .collect();
+        let bookmarks: Vec<serde_json::Value> = iv
+            .bookmarks
+            .borrow()
+            .list
+            .iter()
+            .map(|b| serde_json::json!({ "title": b.title, "url": b.url }))
+            .collect();
+        let state = serde_json::json!({
+            "actions": actions,
+            "conflicts": keys::conflicts(&bindings),
+            "global": crate::hotkey::current().map(|s| s.symbols()).unwrap_or_default(),
+            "slash": iv.slash,
+            "search": cfg.search,
+            "zoom": cfg.default_zoom,
+            "video": iv.home_video.borrow().clone(),
+            "bookmarks": bookmarks,
+            "browsers": import::detect().into_iter().map(|f| f.name).collect::<Vec<_>>(),
+            "history": iv.history.borrow().list.len(),
+            "message": message,
+        });
+        // "</" is escaped so no value (a bookmark title) can close the page's <script>.
+        state.to_string().replace("</", "<\\/")
+    }
+
+    fn push_state(&self, message: &str) {
+        let Some((_, view)) = self.ivars().panel.borrow().clone() else { return };
+        let script = format!("window.genzState && genzState({})", self.settings_state(message));
+        // unsafe: runs our own script in our own page.
+        unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+    }
+
+    /// Applies one change from the settings page. Returns the line to show there.
+    fn settings_change(&self, what: &str, msg: &serde_json::Value) -> String {
+        use crate::config::{Change, save};
+        let iv = self.ivars();
+        let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
+        let result = match what {
+            "record" => {
+                *iv.recording.borrow_mut() = Some(text("id"));
+                return String::new();
+            }
+            "key" => {
+                let id = text("id");
+                let known = id == "global" || keys::ACTIONS.iter().any(|a| a.id == id);
+                if !known {
+                    return String::new();
+                }
+                let result = save(&Change::Key(&id, msg["keys"].as_str()));
+                result.map(|()| self.apply_keys())
+            }
+            "search" => {
+                let value = text("value");
+                let ok = matches!(value.as_str(), "duckduckgo" | "google")
+                    || (value.starts_with("https://") && value.contains("{q}"));
+                if !ok {
+                    return "A custom search needs an https:// address with {q} in it.".into();
+                }
+                *iv.search.borrow_mut() = input::search_template(&value).to_string();
+                save(&Change::Text("search", &value)).map(|()| "Search engine saved.".into())
+            }
+            "zoom" => {
+                let value = msg["value"].as_f64().unwrap_or(1.0).clamp(0.5, 3.0);
+                *iv.zooms.borrow_mut() = Zooms::load(value);
+                save(&Change::Number("default_zoom", value)).map(|()| "Page size saved.".into())
+            }
+            "clearVideo" => {
+                let _ = std::fs::remove_file(home::saved_path());
+                *iv.home_video.borrow_mut() = None;
+                if self.home_on_screen() {
+                    self.drop_home();
+                    self.show_home();
+                    self.raise_panel();
+                }
+                Ok("Home video removed.".into())
+            }
+            "tour" => {
+                self.show_tour();
+                return String::new();
+            }
+            "deleteBookmark" => {
+                iv.bookmarks.borrow_mut().remove(&text("url"));
+                Ok(String::new())
+            }
+            "clearHistory" => {
+                iv.history.borrow_mut().clear();
+                Ok("History cleared.".into())
+            }
+            "clearData" => {
+                // WKWebsiteDataStore holds every site's cookies, storage and cache.
+                // unsafe: plain calls with valid arguments; the empty block runs when done.
+                unsafe {
+                    let store = WKWebsiteDataStore::defaultDataStore(self.mtm());
+                    let types = WKWebsiteDataStore::allWebsiteDataTypes(self.mtm());
+                    store.removeDataOfTypes_modifiedSince_completionHandler(
+                        &types,
+                        &objc2_foundation::NSDate::distantPast(),
+                        &RcBlock::new(|| {}),
+                    );
+                }
+                Ok("Website data cleared. Sites will ask you to sign in again.".into())
+            }
+            _ => return String::new(),
+        };
+        result.unwrap_or_else(|e| e)
+    }
+
+    /// The home page was rebuilt under an open panel: put the panel back on top.
+    fn raise_panel(&self) {
+        let iv = self.ivars();
+        if let Some((glass, _)) = iv.panel.borrow().as_ref() {
+            glass.removeFromSuperview();
+            iv.root.addSubview_positioned_relativeTo(glass, NSWindowOrderingMode::Below, Some(&iv.bar));
+        }
+    }
+
+    /// Reloads shortcuts from config.toml into the menu and the global hotkey.
+    fn apply_keys(&self) -> String {
+        let iv = self.ivars();
+        let cfg = crate::config::load();
+        *iv.bindings.borrow_mut() = keys::bindings(&cfg.keys);
+        NSApplication::sharedApplication(self.mtm()).setMainMenu(Some(&crate::main_menu(self.mtm(), self)));
+        let global = cfg.keys.get("global").map_or(keys::GLOBAL_DEFAULT, String::as_str);
+        if crate::hotkey::register(self, Shortcut::parse(global).as_ref()) {
+            "Saved.".into()
+        } else {
+            "Saved, but another app already uses that global key.".into()
+        }
+    }
+
+    /// The keys pressed while Settings was recording a shortcut.
+    fn recorded(&self, e: &NSEvent) {
+        let iv = self.ivars();
+        if e.keyCode() == KEY_ESCAPE {
+            iv.recording.borrow_mut().take();
+            self.push_state("");
+            return;
+        }
+        let flags = e.modifierFlags();
+        let shortcut = crate::hotkey::key_for(e.keyCode()).map(|key| Shortcut {
+            key: key.to_string(),
+            cmd: flags.contains(NSEventModifierFlags::Command),
+            shift: flags.contains(NSEventModifierFlags::Shift),
+            alt: flags.contains(NSEventModifierFlags::Option),
+            ctrl: flags.contains(NSEventModifierFlags::Control),
+        });
+        let Some(shortcut) = shortcut.filter(|s| s.cmd || s.ctrl) else {
+            self.push_state("Use ⌘ or ⌃ together with a key. Esc cancels.");
+            return;
+        };
+        let Some(id) = iv.recording.borrow_mut().take() else { return };
+        let saved = crate::config::save(&crate::config::Change::Key(&id, Some(&shortcut.text())));
+        let message = saved.map(|()| self.apply_keys()).unwrap_or_else(|e| e);
+        self.push_state(&message);
     }
 
     fn start_download(&self, task: &WKDownload) {
@@ -1722,7 +1923,8 @@ impl Browser {
                 self.import_bookmarks(which);
             }
             None if matches!(mode, Mode::NewTab | Mode::NewPrivate | Mode::EditUrl) => {
-                if let Some(url) = input::resolve(&text, &iv.search, &iv.slash) {
+                let url = input::resolve(&text, &iv.search.borrow(), &iv.slash);
+                if let Some(url) = url {
                     self.open(&url, mode, cmd);
                 }
             }
