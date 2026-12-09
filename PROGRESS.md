@@ -105,3 +105,35 @@
 **Memory cost**
 - No new crates. The key monitor is a closure AppKit calls per key event; it costs nothing while idle.
 - The 9 switcher rows are created once and reused.
+
+## Milestone 4: Slash commands
+
+**Built**
+- `config.rs`: the built-in commands from the spec (`/ch`, `/cl`, `/g`, `/d`, `/yt`, `/gh`).
+  - A `[slash]` table in `config.toml` adds commands, changes a built-in, or removes one with `""`.
+  - Adding a command is one line: `w = "https://en.wikipedia.org/w/index.php?search={q}"`.
+- `input.rs`: `/name text` fills that command's template with the URL-encoded text. An unknown `/name` is searched as typed.
+- `Cmd+Return` in the bar opens in a new tab. `Return` in the `Cmd+L` bar replaces the current page.
+- The command bar placeholder mentions `/`.
+
+**Tested**
+- `cargo test`: 17 tests. New ones cover filling a template, extra spaces, a command with no text, an unknown command searched as text, and the config table adding, overriding and removing.
+- `cargo clippy --all-targets`: no warnings.
+- Live, with `config.example.toml` installed:
+  - `Cmd+T` `/yt lofi beats` opened YouTube results.
+  - `Cmd+L` `/gh objc2` + `Return` replaced YouTube with GitHub search in the same tab.
+  - `Cmd+L` `/w Rust (programming language)` + `Cmd+Return` opened Wikipedia in a new tab (a custom command from the config).
+  - `Cmd+E` then listed exactly those 3 tabs.
+
+**Not tested by me**
+- `/ch` and `/cl`: they need you signed in to ChatGPT/Claude, and the spec notes their `?q=` behaviour can change.
+
+**Changes from SPEC.md**
+- "Return opens in the current tab, Cmd+Return in a new tab" applies to the `Cmd+L` bar. From `Cmd+T` everything already opens in a new tab, because the spec defines `Cmd+T` as "new tab".
+- `/t` (terminal) and `/s` (switch space) are built-ins that come with milestones 9 and 6.
+
+**Memory cost**
+- None: a small map of templates held in memory.
+
+**Noticed for later**
+- Over a white page the HUD blur turns light grey, and the white switcher text loses contrast. Milestone 11 (theme) should darken the bar's tint.

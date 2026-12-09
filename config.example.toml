@@ -4,3 +4,10 @@ home_url = "https://duckduckgo.com"
 # Search engine for plain text in the command bar: "duckduckgo", "google",
 # or a custom URL with {q} where the search text goes.
 search = "duckduckgo"
+
+# Slash commands: type "/name text" in the command bar. {q} is replaced by the text.
+# Built in: ch (ChatGPT), cl (Claude), g (Google), d (DuckDuckGo), yt (YouTube), gh (GitHub).
+# Add your own, change a built-in, or remove one with an empty string.
+[slash]
+w = "https://en.wikipedia.org/w/index.php?search={q}"
+# ch = ""

@@ -5,6 +5,7 @@
 //! tells it about typing and Return/Escape, and WebKit asks it to open popup windows.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -49,8 +50,9 @@ enum Mode {
 const ROWS: usize = 9;
 const ROW_HEIGHT: f64 = 34.0;
 const BAR_HEIGHT: f64 = 60.0;
-/// Virtual key code of the Tab key (the same on every keyboard layout).
+/// Virtual key codes (the same on every keyboard layout).
 const KEY_TAB: u16 = 48;
+const KEY_RETURN: u16 = 36;
 
 struct Tab {
     id: TabId,
@@ -80,6 +82,8 @@ pub struct Ivars {
     /// Text last searched with Cmd+F, kept so Cmd+F again starts from it.
     last_find: RefCell<String>,
     search: String,
+    /// Slash commands: name → URL template with `{q}`.
+    slash: BTreeMap<String, String>,
     /// One configuration shared by all tabs, so they share cookies and logins.
     web_config: Retained<WKWebViewConfiguration>,
 }
@@ -157,12 +161,19 @@ define_class!(
     // protocol's methods with the right signatures.
     unsafe impl NSControlTextEditingDelegate for Browser {
         // AppKit turns special keys into commands: Return = `insertNewline:`,
-        // Escape = `cancelOperation:`, arrows = `moveUp:`/`moveDown:`.
+        // Escape = `cancelOperation:`, arrows = `moveUp:`/`moveDown:`. Cmd+Return has no
+        // command of its own and arrives as `noop:`, so we check the key itself.
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn do_command(&self, _control: &NSControl, _view: &NSTextView, command: Sel) -> bool {
             let switching = self.ivars().mode.get() == Mode::Switch;
-            if command == sel!(insertNewline:) {
-                self.submit();
+            let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let cmd_return = event.is_some_and(|e| {
+                e.r#type() == NSEventType::KeyDown
+                    && e.keyCode() == KEY_RETURN
+                    && e.modifierFlags().contains(NSEventModifierFlags::Command)
+            });
+            if command == sel!(insertNewline:) || cmd_return {
+                self.submit(cmd_return);
                 true
             } else if command == sel!(cancelOperation:) {
                 self.hide_bar();
@@ -273,6 +284,7 @@ impl Browser {
             mode: Cell::new(Mode::NewTab),
             last_find: RefCell::new(String::new()),
             search: input::search_template(&cfg.search).to_string(),
+            slash: cfg.slash_commands(),
             // unsafe: plain constructor, marked unsafe by the binding; main thread only.
             web_config: unsafe { WKWebViewConfiguration::new(mtm) },
         });
@@ -422,8 +434,8 @@ impl Browser {
         let iv = self.ivars();
         iv.mode.set(mode);
         let (text, placeholder) = match mode {
-            Mode::NewTab => (String::new(), "Search or enter address"),
-            Mode::EditUrl => (current_url(self.current_view()), "Search or enter address"),
+            Mode::NewTab => (String::new(), "Search, enter address, or / for commands"),
+            Mode::EditUrl => (current_url(self.current_view()), "Search, enter address, or / for commands"),
             Mode::Find => (iv.last_find.borrow().clone(), "Find in page"),
             Mode::Switch => (String::new(), "Switch to tab"),
         };
@@ -544,8 +556,8 @@ impl Browser {
         }
     }
 
-    /// Return pressed in the bar.
-    fn submit(&self) {
+    /// Return pressed in the bar. `new_tab` = Cmd+Return.
+    fn submit(&self, new_tab: bool) {
         let iv = self.ivars();
         let text = iv.field.stringValue().to_string();
         match iv.mode.get() {
@@ -564,9 +576,11 @@ impl Browser {
                 }
             }
             mode => {
-                let Some(url) = input::resolve(&text, &iv.search) else { return };
+                let Some(url) = input::resolve(&text, &iv.search, &iv.slash) else { return };
+                // Cmd+L + Return replaces the current page; Cmd+T, or Cmd+Return anywhere,
+                // opens a new tab.
                 let view = match (mode, self.current_view()) {
-                    (Mode::EditUrl, Some(view)) => view,
+                    (Mode::EditUrl, Some(view)) if !new_tab => view,
                     _ => self.add_tab(&iv.web_config),
                 };
                 load(&view, &url);

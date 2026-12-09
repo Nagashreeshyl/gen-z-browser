@@ -1,12 +1,23 @@
 //! What text typed into the command bar means: a URL to open, or a search.
 //! Pure functions with no macOS calls, so they're tested with `cargo test`.
 
+use std::collections::BTreeMap;
+
 /// Turns command-bar text into the URL to load. `search` is a template where `{q}`
-/// is replaced by the URL-encoded text. Returns None for empty input.
-pub fn resolve(text: &str, search: &str) -> Option<String> {
+/// is replaced by the URL-encoded text; `slash` maps command names to templates.
+/// Returns None for empty input.
+pub fn resolve(text: &str, search: &str, slash: &BTreeMap<String, String>) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;
+    }
+    // "/yt lofi beats" → the `yt` template with "lofi beats". An unknown command is
+    // just searched as typed.
+    if let Some(command) = text.strip_prefix('/') {
+        let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        if let Some(template) = slash.get(name) {
+            return Some(template.replace("{q}", &encode(rest.trim())));
+        }
     }
     Some(if text.contains("://") || text.starts_with("about:") {
         text.to_string()
@@ -68,8 +79,15 @@ mod tests {
     use super::*;
     const DDG: &str = "https://duckduckgo.com/?q={q}";
 
+    fn slash() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("yt".to_string(), "https://www.youtube.com/results?search_query={q}".to_string()),
+            ("cl".to_string(), "https://claude.ai/new?q={q}".to_string()),
+        ])
+    }
+
     fn r(text: &str) -> String {
-        resolve(text, DDG).unwrap()
+        resolve(text, DDG, &slash()).unwrap()
     }
 
     #[test]
@@ -102,14 +120,26 @@ mod tests {
     }
 
     #[test]
+    fn slash_commands_fill_their_template() {
+        assert_eq!(r("/yt lofi beats"), "https://www.youtube.com/results?search_query=lofi%20beats");
+        assert_eq!(r("/cl  explain  rust lifetimes "), "https://claude.ai/new?q=explain%20%20rust%20lifetimes");
+        assert_eq!(r("/yt"), "https://www.youtube.com/results?search_query=");
+    }
+
+    #[test]
+    fn unknown_slash_command_is_searched() {
+        assert_eq!(r("/nope hi"), "https://duckduckgo.com/?q=%2Fnope%20hi");
+    }
+
+    #[test]
     fn empty_input_does_nothing() {
-        assert_eq!(resolve("   ", DDG), None);
+        assert_eq!(resolve("   ", DDG, &slash()), None);
     }
 
     #[test]
     fn engines() {
         assert_eq!(search_template("google"), "https://www.google.com/search?q={q}");
         assert_eq!(search_template("https://x.test/?s={q}"), "https://x.test/?s={q}");
-        assert_eq!(resolve("ü", search_template("google")).unwrap(), "https://www.google.com/search?q=%C3%BC");
+        assert_eq!(resolve("ü", search_template("google"), &slash()).unwrap(), "https://www.google.com/search?q=%C3%BC");
     }
 }
