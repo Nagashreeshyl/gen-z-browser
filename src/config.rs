@@ -7,11 +7,14 @@ use std::path::PathBuf;
 pub struct Config {
     /// Page opened at launch.
     pub home_url: String,
+    /// Search engine for plain text typed into the command bar:
+    /// "duckduckgo", "google", or a custom URL with `{q}` where the search text goes.
+    pub search: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { home_url: "https://duckduckgo.com".into() }
+        Self { home_url: "https://duckduckgo.com".into(), search: "duckduckgo".into() }
     }
 }
 

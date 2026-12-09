@@ -11,6 +11,10 @@ objc2 = "0.6.5"
 objc2-foundation = "0.3.2"  # NSString, NSURL, NSURLRequest
 objc2-app-kit = "0.3.2"     # NSApplication, NSWindow, NSMenu, NSScreen
 objc2-web-kit = "0.3.2"     # WKWebView (the system WebKit, the engine Safari uses)
+objc2-quartz-core = "0.3.2" # CALayer corner curve for the squircle command bar
+# Objective-C closures ("blocks"), used for WebKit callbacks such as find results.
+# Both were already compiled in through objc2-app-kit / objc2-web-kit: no new code.
+block2 = "0.6.2"
 # Reads config.toml into a Rust struct. Runs once at startup, so memory cost is tiny.
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"

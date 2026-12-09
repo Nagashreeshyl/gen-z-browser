@@ -1,2 +1,6 @@
 # Copy to ~/.config/genz/config.toml. Every key is optional.
 home_url = "https://duckduckgo.com"
+
+# Search engine for plain text in the command bar: "duckduckgo", "google",
+# or a custom URL with {q} where the search text goes.
+search = "duckduckgo"

@@ -12,8 +12,10 @@
 - `cargo build`, `cargo clippy --all-targets`: no warnings.
 - `cargo test`: 3 config tests (empty file, `home_url` read, broken TOML is an error).
 - Launched the release build in the background: the process starts and stays up.
-- Live screen checks (screenshot, typing, copy/paste, Cmd+Tab, Cmd+Q, config change): **pending**.
-  macOS denied `screencapture` and `osascript` keystrokes until the Claude app has Screen Recording and Accessibility permission.
+- Live checks, run together with milestone 2 (same build): screenshots with `screencapture`, keys with `osascript`.
+  Page fills the screen with no title bar, Dock or menu bar; keys reach the page; Cmd+C/Cmd+V work;
+  switching to Finder brings the menu bar back and switching back hides it; Cmd+Q quits;
+  `home_url = "https://github.com"` opens GitHub; a broken config prints a warning and opens DuckDuckGo.
 
 **Changes from SPEC.md**
 - Added a hidden menu bar with Quit (`Cmd+Q`) and Edit (undo, redo, cut, copy, paste, select all). Without it, a borderless full-screen app can't be quit, and copy/paste never reach the web view. Milestone 8 replaces it with the real shortcut layer.
@@ -22,3 +24,47 @@
 - `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-web-kit`: thin bindings to frameworks macOS already loads; about nothing extra at run time.
 - `serde`, `toml`: parse the config once at startup; a few KB.
 - Release binary: 677 KB. No background tasks.
+
+## Milestone 2: Command bar and tabs
+
+**Built**
+- `src/input.rs`: what command-bar text means. URLs and bare domains (`github.com`, `localhost:3000`, IPs) open; anything else is searched. Search text is percent-encoded.
+- `src/config.rs`: new `search` setting: `"duckduckgo"` (default), `"google"`, or a custom URL with `{q}`.
+- `src/browser.rs`: `Browser`, an Objective-C class written in Rust that owns:
+  - tabs: a list of `WKWebView`s with no tab bar; only the visible one is in the view tree;
+  - the command bar: a squircle (continuous-corner) `NSVisualEffectView` with the dark HUD blur, holding one text field.
+- Shortcuts (through the hidden menu): `Cmd+T` new tab via the bar, `Cmd+L` edit the current URL, `Cmd+W` close tab, `Cmd+[`/`Cmd+]` back/forward, `Cmd+R` reload, `Cmd+F` find in page.
+  - Find: `Return` goes to the next match, `Shift+Return` to the previous one, and the text turns red when there's no match. It uses WebKit's own `findString`.
+- Links that open a new window (`target="_blank"`, `window.open`) open as a new tab (`WKUIDelegate`).
+- Closing the last tab leaves just the command bar. There's no new-tab page, so `Esc` does nothing there.
+
+**Tested**
+- `cargo test`: 9 tests (3 config, 6 URL-vs-search: domains, full URLs, local http, plain-text search with encoding, empty input, engine templates).
+- `cargo clippy --all-targets`: no warnings.
+- Live, with screenshots after each step:
+  - `Cmd+T` → "rust book" → `Return` opens DDG results in a new tab.
+  - `Cmd+L` shows the current URL selected; typing `github.com/rust-lang` loads it in the same tab.
+  - `Cmd+[` goes back, `Cmd+]` forward.
+  - `Cmd+F` "Stanford" highlights the match.
+  - `Cmd+W` returns to the previous tab.
+  - Copy in the bar, `Esc`, paste into a new bar.
+  - A `target="_blank"` link opens a new tab, and `Cmd+W` returns to the opener.
+  - Closing the last tab shows only the bar; typing a domain reopens a tab.
+  - `search = "google"` searches Google.
+
+**Not tested by me**
+- `Cmd+R` was sent but a reload can't be seen in a screenshot.
+- `Shift+Return` (previous match) wasn't tried.
+
+**Changes from SPEC.md**
+- Shortcuts go through hidden menu items for now; milestone 8 adds the event monitor.
+- Find in page reuses the command bar (placed near the top) instead of a separate find bar.
+- `Cmd+W` goes to the tab before the closed one; milestone 3 changes this to most recently used.
+- Command-bar results (open tabs, history, bookmarks) aren't in milestone 2's list in the spec; they come with milestone 3 and later.
+- The command bar has no thin grey border yet: that needs a Core Graphics colour. It comes with the theme in milestone 11.
+
+**Memory cost**
+- `block2`, `objc2-quartz-core`: already compiled in through AppKit/WebKit; nothing new.
+- All tabs share one `WKWebViewConfiguration`, so they share cookies and WebKit's network process.
+- Each open tab is a live WKWebView until milestone 5 adds suspension.
+- The browser process measured 26 MB with one tab (the page's WebKit process is separate). No background tasks.

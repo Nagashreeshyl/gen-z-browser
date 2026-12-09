@@ -1,21 +1,23 @@
-//! Milestone 1: one full-screen borderless window holding one WKWebView.
+//! App setup: the full-screen borderless window, the hidden menu that carries the
+//! shortcuts, and the event loop. Tabs and the command bar live in browser.rs.
 //!
 //! Every macOS type here (NSApplication, NSWindow, WKWebView…) is an Objective-C object.
 //! The `objc2` crates give Rust bindings to them. Many calls are marked `unsafe` because
 //! Rust can't check Apple's rules for us (right thread, right argument types, object
 //! lifetimes). Each `unsafe` block below says why that one is fine.
 
+mod browser;
 mod config;
+mod input;
 
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
     NSBackingStoreType, NSMenu, NSMenuItem, NSResponder, NSScreen, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{NSObject, NSString, NSURL, NSURLRequest};
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+use objc2_foundation::{NSObject, NSString};
 
 define_class!(
     // `define_class!` creates a new Objective-C class at runtime: a subclass of NSWindow.
@@ -52,7 +54,6 @@ fn main() {
     // Regular = a normal app with a Dock icon that can take keyboard focus. A plain
     // binary started from the terminal would otherwise get no focus at all.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    app.setMainMenu(Some(&main_menu(mtm)));
 
     // NSScreen::frame is the whole display in points, menu bar area included.
     let frame = NSScreen::mainScreen(mtm).expect("no screen").frame();
@@ -73,28 +74,11 @@ fn main() {
     // also frees it, which would free it twice. Turning that off leaves Rust in charge.
     unsafe { window.setReleasedWhenClosed(false) };
 
-    // WKWebView: Apple's WebKit page view, the engine Safari uses. The page itself runs
-    // in a separate WebKit process that macOS starts for us, and its memory lives there.
-    // unsafe: the binding marks this initializer unsafe. We pass a fresh, valid configuration
-    // and call it on the main thread, which is all it needs.
-    let webview = unsafe {
-        WKWebView::initWithFrame_configuration(
-            WKWebView::alloc(mtm),
-            frame,
-            &WKWebViewConfiguration::new(mtm),
-        )
-    };
-    let url = NSURL::URLWithString(&NSString::from_str(&cfg.home_url))
-        .unwrap_or_else(|| panic!("home_url is not a valid URL: {}", cfg.home_url));
-    // unsafe: loadRequest is marked unsafe in the binding only because it returns an
-    // optional navigation object we ignore. The request is a valid NSURLRequest.
-    unsafe { webview.loadRequest(&NSURLRequest::requestWithURL(&url)) };
-
-    // The content view fills the window and resizes with it.
-    window.setContentView(Some(&webview));
     window.makeKeyAndOrderFront(None);
-    // First responder = the view that gets keystrokes. Without this, typing goes nowhere.
-    window.makeFirstResponder(Some(&webview));
+    // Browser owns the tabs and the command bar and becomes the window's content.
+    // `browser` must outlive app.run(), which never returns, so it lives for the whole app.
+    let browser = browser::Browser::new(&window, &cfg);
+    app.setMainMenu(Some(&main_menu(mtm, &browser)));
 
     #[allow(deprecated)] // the replacement, `activate`, won't take focus from the terminal that launched us
     app.activateIgnoringOtherApps(true);
@@ -107,17 +91,18 @@ fn main() {
     app.run();
 }
 
-/// The menu bar is hidden, but its key equivalents still work. Without it there is no
-/// Cmd+Q, and copy/paste never reach the web view (AppKit sends `copy:` etc. down to
-/// the first responder). Milestone 8 replaces this with the real shortcut layer.
-fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+/// The menu bar is hidden, but its key equivalents still work, so menu items are how
+/// shortcuts reach the app for now. Milestone 8 replaces this with the real shortcut layer.
+/// Items with a target call that object (our Browser). Items without one go to whatever
+/// view has keyboard focus: that's how Cmd+C reaches the page or the command bar.
+fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMenu> {
     let bar = NSMenu::new(mtm);
-    let submenu = |title: &str, items: &[(&str, Sel, &str)]| {
+    let submenu = |title: &str, target: Option<&AnyObject>, items: &[(&str, Sel, &str)]| {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
         for (name, action, key) in items {
             // unsafe: `action` is a selector (a method name) that AppKit will send when the
-            // key is pressed. Rust can't check it exists. These are standard responder
-            // actions (terminate:, copy:…) that NSApplication and WKWebView implement.
+            // key is pressed. Rust can't check it exists. Each one is either a standard
+            // responder action (terminate:, copy:…) or one Browser defines.
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
@@ -126,15 +111,18 @@ fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
                     &NSString::from_str(key), // lowercase = Cmd+key, uppercase = Cmd+Shift+key
                 )
             };
+            // unsafe: menu targets are weak references; Browser lives as long as the app.
+            unsafe { item.setTarget(target) };
             menu.addItem(&item);
         }
         let holder = NSMenuItem::new(mtm);
         holder.setSubmenu(Some(&menu));
         bar.addItem(&holder);
     };
-    submenu("Gen Z", &[("Quit", sel!(terminate:), "q")]);
+    submenu("Gen Z", None, &[("Quit", sel!(terminate:), "q")]);
     submenu(
         "Edit",
+        None,
         &[
             ("Undo", sel!(undo:), "z"),
             ("Redo", sel!(redo:), "Z"),
@@ -142,6 +130,19 @@ fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
             ("Copy", sel!(copy:), "c"),
             ("Paste", sel!(paste:), "v"),
             ("Select All", sel!(selectAll:), "a"),
+        ],
+    );
+    submenu(
+        "Browse",
+        Some(browser),
+        &[
+            ("New Tab", sel!(newTab:), "t"),
+            ("Edit Address", sel!(editURL:), "l"),
+            ("Close Tab", sel!(closeTab:), "w"),
+            ("Back", sel!(back:), "["),
+            ("Forward", sel!(forward:), "]"),
+            ("Reload", sel!(reloadPage:), "r"),
+            ("Find in Page", sel!(findInPage:), "f"),
         ],
     );
     bar
