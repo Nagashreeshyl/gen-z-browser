@@ -34,8 +34,8 @@ use objc2_quartz_core::kCACornerCurveContinuous;
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation,
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore, WKWindowFeatures,
+    WKNavigationResponsePolicy, WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate,
+    WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 
 use crate::config::Config;
@@ -106,6 +106,10 @@ const KEY_ESCAPE: u16 = 53;
 /// The home page's origin. It isn't fetched; it only gives the page a stable web address
 /// so YouTube's player accepts being embedded in it.
 const HOME_ORIGIN: &str = "https://home.genz.local/";
+/// The origin of our own full-screen pages (the welcome tour, settings). Only pages at
+/// this address, loaded by us, may send messages to the app.
+const PANEL_HOST: &str = "app.genz.local";
+const WELCOME_HTML: &str = include_str!("welcome.html");
 const READER_JS: &str = include_str!("reader.js");
 const PIP_JS: &str = include_str!("pip.js");
 
@@ -182,6 +186,9 @@ pub struct Ivars {
     /// The home video, already resolved to a YouTube or file link.
     home_video: RefCell<Option<String>>,
     zooms: RefCell<Zooms>,
+    /// The full-screen page on top (welcome tour or settings): the frosted glass behind
+    /// it, and its web view. Both exist only while it's open.
+    panel: RefCell<Option<(Retained<NSVisualEffectView>, Retained<WKWebView>)>>,
     /// Fetches wallpaper pages to find their video. Its callbacks run on the main thread.
     session: Retained<NSURLSession>,
     /// One configuration shared by all normal tabs, so they share cookies and logins.
@@ -256,6 +263,11 @@ define_class!(
         #[unsafe(method(showDownloads:))]
         fn downloads_action(&self, _sender: Option<&AnyObject>) {
             self.open_bar(Mode::Downloads);
+        }
+
+        #[unsafe(method(showTour:))]
+        fn tour_action(&self, _sender: Option<&AnyObject>) {
+            self.show_tour();
         }
 
         #[unsafe(method(importBookmarks:))]
@@ -411,10 +423,24 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_action(
             &self,
-            _view: &WKWebView,
+            view: &WKWebView,
             action: &WKNavigationAction,
             decide: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
+            // Our own pages may never navigate away: a link in them opens in a new tab,
+            // so no web page can ever load where the app's message channel is.
+            if self.is_panel(view) {
+                // unsafe: plain property getters on a valid object.
+                let url = unsafe { action.request().URL() };
+                let ours = url.as_ref().and_then(|u| u.host()).is_some_and(|h| h.to_string() == PANEL_HOST);
+                if !ours && let Some(url) = url.and_then(|u| u.absoluteString()) {
+                    self.close_panel();
+                    let config = self.ivars().web_config.clone();
+                    load(&self.add_tab(&config, false), &url.to_string());
+                }
+                decide.call((if ours { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
+                return;
+            }
             // unsafe: plain property getters on a valid object, marked unsafe by the binding.
             let (download, cmd_click, url) = unsafe {
                 (
@@ -491,6 +517,14 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
             self.page_loaded(view);
+        }
+    }
+
+    // WKScriptMessageHandler: messages from our own pages (`webkit.messageHandlers.genz`).
+    unsafe impl WKScriptMessageHandler for Browser {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn message(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            self.panel_message(message);
         }
     }
 
@@ -637,6 +671,7 @@ impl Browser {
             downloads: RefCell::new(Vec::new()),
             home: RefCell::new(None),
             home_video: RefCell::new(saved_video.filter(|s| !s.is_empty())),
+            panel: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
             web_config: make_config(mtm, false),
@@ -690,7 +725,8 @@ impl Browser {
             let flags = e.modifierFlags();
             let ctrl = flags.contains(NSEventModifierFlags::Control);
             let cmd = flags.contains(NSEventModifierFlags::Command);
-            let bar_hidden = iv.bar.isHidden();
+            // While the tour or settings is open, keys belong to that page.
+            let bar_hidden = iv.bar.isHidden() && iv.panel.borrow().is_none();
             let key_down = e.r#type() == NSEventType::KeyDown;
             if key_down && ctrl && e.keyCode() == KEY_TAB {
                 browser.cycle_step(flags.contains(NSEventModifierFlags::Shift));
@@ -1097,22 +1133,139 @@ impl Browser {
     /// Imports from browser number `which` in `import::detect()`, or from a file the
     /// person picks when `which` is None.
     fn import_bookmarks(&self, which: Option<usize>) {
+        if let Some(text) = self.import_from(which) {
+            self.toast(&text);
+        }
+    }
+
+    /// Runs an import and returns what to tell the person (None if they cancelled).
+    fn import_from(&self, which: Option<usize>) -> Option<String> {
         let source = match which {
             Some(i) => import::detect().into_iter().nth(i).map(|f| f.source),
             None => pick_file(self.mtm()).map(import::Source::Html),
-        };
-        let Some(source) = source else { return };
-        match import::read(&source) {
+        }?;
+        Some(match import::read(&source) {
             Ok(entries) => {
                 let found = entries.len();
                 let added = self.ivars().bookmarks.borrow_mut().import(entries);
-                self.toast(&match (found, added) {
+                match (found, added) {
                     (0, _) => "No bookmarks found there".to_string(),
                     (_, 0) => "You already have all of those bookmarks".to_string(),
-                    (_, n) => format!("Imported {n} bookmarks · ⌘B to see them"),
-                });
+                    (_, n) => format!("Imported {n} bookmarks. ⌘B shows them."),
+                }
             }
-            Err(message) => self.toast(&message),
+            Err(message) => message,
+        })
+    }
+
+    // ---------- our own pages: the welcome tour and settings ----------
+
+    fn is_panel(&self, view: &WKWebView) -> bool {
+        self.ivars().panel.borrow().as_ref().is_some_and(|(_, v)| std::ptr::eq(&**v, view))
+    }
+
+    /// Opens one of our own pages full screen over frosted glass. Its configuration
+    /// has the `genz` message handler; normal tabs never get one.
+    fn show_panel(&self, html: &str) {
+        let iv = self.ivars();
+        self.close_panel();
+        iv.bar.setHidden(true);
+        let mtm = self.mtm();
+        let config = make_config(mtm, false);
+        // unsafe: registers `self` for messages named "genz" from pages in this view.
+        // WebKit keeps a strong reference to the handler; Browser lives forever anyway.
+        unsafe {
+            config
+                .userContentController()
+                .addScriptMessageHandler_name(ProtocolObject::from_ref(self), &NSString::from_str("genz"));
+        }
+        let glass = glass_view(mtm, 0.0);
+        glass.setFrame(iv.root.bounds());
+        glass.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        glass.setAppearance(dark().as_deref());
+        let view = self.make_web_view(&config);
+        view.setFrame(iv.root.bounds());
+        // Transparent, so the frosted glass shows through. "drawsBackground" is a
+        // key-value setting WKWebView understands on macOS.
+        // unsafe: setValue:forKey: on a key WKWebView supports.
+        unsafe {
+            let _: () = msg_send![&*view, setValue: &*objc2_foundation::NSNumber::new_bool(false), forKey: &*NSString::from_str("drawsBackground")];
+        }
+        glass.addSubview(&view);
+        iv.root.addSubview_positioned_relativeTo(&glass, NSWindowOrderingMode::Below, Some(&iv.bar));
+        let base = NSURL::URLWithString(&NSString::from_str(&format!("https://{PANEL_HOST}/")));
+        // unsafe: loads our own HTML; the returned navigation object is ignored.
+        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(html), base.as_deref()) };
+        iv.window.makeFirstResponder(Some(&view));
+        *iv.panel.borrow_mut() = Some((glass, view));
+    }
+
+    fn close_panel(&self) {
+        let iv = self.ivars();
+        let Some((glass, view)) = iv.panel.borrow_mut().take() else { return };
+        // unsafe: removes the handler we added, so the page can't keep the app alive.
+        unsafe {
+            view.configuration().userContentController().removeScriptMessageHandlerForName(&NSString::from_str("genz"));
+        }
+        glass.removeFromSuperview();
+        let front = iv.home.borrow().clone().or_else(|| self.page());
+        if let Some(front) = front {
+            iv.window.makeFirstResponder(Some(&front));
+        }
+    }
+
+    /// On the very first launch, the welcome tour.
+    pub fn welcome_if_new(&self) {
+        if !store::dir().join("welcomed").exists() {
+            self.show_tour();
+        }
+    }
+
+    fn show_tour(&self) {
+        let iv = self.ivars();
+        let keys: serde_json::Map<String, serde_json::Value> = keys::ACTIONS
+            .iter()
+            .filter_map(|a| Some((a.id.to_string(), self.shortcut(a.id)?.symbols().into())))
+            .collect();
+        let global = crate::hotkey::current().map(|s| s.symbols()).unwrap_or_default();
+        let browsers: Vec<String> = import::detect().into_iter().map(|f| f.name).collect();
+        let data = serde_json::json!({ "keys": keys, "global": global, "browsers": browsers });
+        // JSON is valid JavaScript; "</" is escaped so no value can close the <script>.
+        let data = data.to_string().replace("</", "<\\/");
+        if self.home_on_screen() || iv.current.get().is_none() {
+            self.show_home();
+        }
+        self.show_panel(&WELCOME_HTML.replace("__GENZ_DATA__", &data));
+    }
+
+    /// A message from one of our pages. Anything not from our own page's main frame,
+    /// at our own address, is ignored.
+    fn panel_message(&self, message: &WKScriptMessage) {
+        // unsafe: plain property getters on a valid message.
+        let (view, frame, body) = unsafe { (message.webView(), message.frameInfo(), message.body()) };
+        let from_us = view.as_deref().is_some_and(|v| self.is_panel(v))
+            // unsafe: plain property getters.
+            && unsafe { frame.isMainFrame() && frame.securityOrigin().host().to_string() == PANEL_HOST };
+        let Some(text) = body.downcast::<NSString>().ok().filter(|_| from_us) else { return };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text.to_string()) else { return };
+        match msg["do"].as_str() {
+            Some("close") => {
+                let flag = store::dir().join("welcomed");
+                let _ = std::fs::create_dir_all(store::dir()).and_then(|()| std::fs::write(flag, ""));
+                self.close_panel();
+            }
+            Some("import") => {
+                let which = msg["index"].as_u64().map(|n| n as usize);
+                let reply = self.import_from(which).unwrap_or_default();
+                if let Some(view) = view {
+                    let script = format!("window.genzImported({})", home::js_string(&reply));
+                    // unsafe: runs our own script in our own page.
+                    unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1264,6 +1417,7 @@ impl Browser {
 
     fn open_bar(&self, mode: Mode) {
         let iv = self.ivars();
+        self.close_panel();
         iv.mode.set(mode);
         let current_url = self.page().map(|v| url_of(&v)).unwrap_or_default();
         let (text, placeholder, symbol) = match mode {

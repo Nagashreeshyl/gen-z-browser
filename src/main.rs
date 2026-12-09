@@ -92,6 +92,7 @@ fn main() {
     if !hotkey::register(&browser, keys::Shortcut::parse(global).as_ref()) {
         eprintln!("genz: the global hotkey {global} is taken by another app or not supported");
     }
+    browser.welcome_if_new();
     // Kept in a variable so the monitor stays installed while the app runs.
     let _key_monitor = browser::Browser::install_key_monitor(&browser);
 

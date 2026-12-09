@@ -60,6 +60,7 @@ pub const ACTIONS: &[Action] = &[
     a("downloads", "Downloads", "showDownloads:", "cmd+shift+j", "Saved", "Your downloads. Return opens one, Cmd+Return shows it in Finder."),
     a("palette", "Command palette", "commandPalette:", "cmd+k", "App", "Every action by name, with its shortcut. The fastest way to find anything."),
     a("settings", "Settings", "openSettings:", "cmd+,", "App", "Shortcuts, bookmarks, privacy, extensions and this guide."),
+    a("tour", "Welcome tour", "showTour:", "", "App", "Replay the tour from your first launch."),
     a("hide", "Hide Gen Z", "hide:", "cmd+h", "App", "Hide the browser to get to other apps. Cmd+Tab also works."),
     a("quit", "Quit", "terminate:", "cmd+q", "App", "Quit. Your tabs come back next time."),
 ];

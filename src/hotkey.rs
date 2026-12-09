@@ -62,6 +62,8 @@ const CONTROL: u32 = 1 << 12;
 thread_local! {
     /// The registered hotkey, so changing it in Settings can remove the old one.
     static CURRENT: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+    /// Which keys it is, for the tour and Settings to show.
+    static KEYS: std::cell::RefCell<Option<Shortcut>> = const { std::cell::RefCell::new(None) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -90,6 +92,7 @@ pub fn register(browser: &Browser, shortcut: Option<&Shortcut>) -> bool {
         if !old.is_null() {
             UnregisterEventHotKey(old);
         }
+        KEYS.set(shortcut.cloned());
         let Some(s) = shortcut else { return true };
         let Some(code) = key_code(&s.key) else { return false };
         let mods = [(s.cmd, CMD), (s.shift, SHIFT), (s.alt, OPTION), (s.ctrl, CONTROL)]
@@ -102,6 +105,11 @@ pub fn register(browser: &Browser, shortcut: Option<&Shortcut>) -> bool {
         CURRENT.set(out);
         status == 0
     }
+}
+
+/// The global hotkey's keys, if one is set.
+pub fn current() -> Option<Shortcut> {
+    KEYS.with_borrow(Clone::clone)
 }
 
 /// The physical key code for a key, on the US layout's positions (Carbon hotkeys name

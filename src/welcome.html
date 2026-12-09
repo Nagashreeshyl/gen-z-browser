@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Welcome to Gen Z</title>
+<meta name="description" content="A seven-step welcome tour of Gen Z Browser's keyboard shortcuts.">
+<style>
+/* Hallmark · custom (pinned by owner: Apple glass, black, white and grey) · shape: app screen · posture: restrained · surface: absolute (tour over the frosted home video) · signature: one big shortcut per step, drawn as keycaps */
+/* critique: one idea per step (a shortcut or a choice); the native blur behind the page does the glass, so the card is a quiet translucent panel; copy stays under 40 words a step */
+/* Hallmark · waive 7b · owner pinned pure black · black and white only, matching the home page */
+:root {
+  --ink: #000;
+  --paper: #f5f5f7;
+  --mute: #a1a1a6;
+  --faint: #8e8e93;
+  --panel: rgb(0 0 0 / 0.38);
+  --hairline: rgb(255 255 255 / 0.14);
+  --cap: rgb(255 255 255 / 0.10);
+  --cap-edge: rgb(255 255 255 / 0.22);
+  --cap-hover: rgb(255 255 255 / 0.16);
+  --white: #fff;
+  --focus: #f5f5f7;
+  --font-ui: -apple-system, "SF Pro Text", system-ui, sans-serif;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  color: var(--paper);
+  font-family: var(--font-ui);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+::selection { background: var(--paper); color: var(--ink); }
+
+main {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.card {
+  width: min(560px, 100%);
+  padding: 48px 48px 32px;
+  box-sizing: border-box;
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 28px;
+}
+
+.step { display: none; }
+.step.is-on { display: block; animation: rise 140ms var(--ease-out); }
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+h1 {
+  margin: 0 0 12px;
+  font-size: 32px;
+  line-height: 1.15;
+  font-weight: 700;
+  text-wrap: balance;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+p {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.5;
+  color: var(--mute);
+}
+
+.keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-top: 32px;
+}
+
+.key { display: grid; gap: 8px; }
+.key span { font-size: 13px; color: var(--mute); }
+
+kbd {
+  justify-self: start;
+  font: 600 22px/1 var(--font-ui);
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--cap);
+  border: 1px solid var(--cap-edge);
+  color: var(--paper);
+}
+
+.browsers { display: grid; gap: 8px; margin-top: 28px; }
+
+button {
+  font: 500 15px/1 var(--font-ui);
+  color: var(--paper);
+  background: var(--cap);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 12px 16px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+button:hover { background: var(--cap-hover); }
+button:active { background: var(--cap-edge); }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; transition: none; }
+button:disabled { color: var(--faint); cursor: default; }
+
+.note { margin-top: 16px; font-size: 14px; min-height: 20px; color: var(--paper); }
+
+footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 40px;
+}
+
+.dots { display: flex; gap: 8px; }
+.dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.dots i.is-on { background: var(--paper); }
+
+.nav { display: flex; gap: 8px; }
+.nav .primary { background: var(--paper); color: var(--ink); border-color: var(--paper); }
+.nav .primary:hover { background: var(--white); }
+
+.hint { margin-top: 16px; font-size: 13px; color: var(--faint); }
+
+@media (prefers-reduced-motion: reduce) {
+  .step.is-on { animation: none; }
+  button { transition: none; }
+}
+</style>
+</head>
+<body>
+<main>
+  <section class="card" aria-live="polite">
+    <div id="steps"></div>
+    <footer>
+      <div class="dots" id="dots" aria-hidden="true"></div>
+      <div class="nav">
+        <button id="back" type="button">Back</button>
+        <button id="next" class="primary" type="button">Continue</button>
+      </div>
+    </footer>
+    <p class="hint">Return or → to continue, ← to go back, Esc to skip.</p>
+  </section>
+</main>
+<script>
+// Filled in by the app: each action's shortcut as you set it, and the browsers found.
+const data = __GENZ_DATA__;
+const key = (id) => data.keys[id] || "";
+
+const steps = [
+  { title: "Welcome to Gen Z",
+    text: "Nothing on screen but the page you're on. Everything else is one shortcut away, and this tour shows the few you need." },
+  { title: "Open anything",
+    text: "Type an address, a search, or a shortcut like /yt lo-fi. Return opens it in a new tab.",
+    keys: [["new_tab", "New tab"], ["edit_address", "Change address"]] },
+  { title: "Jump between tabs",
+    text: "There's no tab bar. Search your tabs by name, flip back to the last one, or jump by number.",
+    keys: [["switch_tab", "Search tabs"], ["@⌃⇥", "Last tab"], ["tab_1", "Tab 1 to 9"]] },
+  { title: "Forgot a shortcut?",
+    text: "The command palette finds every action by name and shows its keys. Settings lets you change any of them.",
+    keys: [["palette", "Command palette"], ["settings", "Settings"]] },
+  { title: "Make home yours",
+    text: "Copy a YouTube, video or wallpaper link, then press ⌘V on this home page. It plays behind everything you do." },
+  { title: "Bring your bookmarks", browsers: true,
+    text: data.browsers.length
+      ? "Pick a browser to copy its bookmarks. You can also do this later from the command palette."
+      : "Export bookmarks from your old browser, then pick the file. You can also do this later from the command palette." },
+  { title: "Private, and always nearby",
+    text: "Private tabs keep no history and lock with Touch ID when you leave them. The global key brings Gen Z up from any app.",
+    keys: [["private_tab", "Private tab"], ["@" + data.global, "From any app"]] },
+];
+
+const host = document.getElementById("steps");
+steps.forEach((s, i) => {
+  const el = document.createElement("article");
+  el.className = "step";
+  const h = document.createElement("h1");
+  h.textContent = s.title;
+  const p = document.createElement("p");
+  p.textContent = s.text;
+  el.append(h, p);
+  const keys = (s.keys || []).map(([id, label]) => [id.startsWith("@") ? id.slice(1) : key(id), label]).filter(([k]) => k);
+  if (keys.length) {
+    const row = document.createElement("div");
+    row.className = "keys";
+    for (const [k, label] of keys) {
+      const box = document.createElement("div");
+      box.className = "key";
+      const cap = document.createElement("kbd");
+      cap.textContent = k;
+      const name = document.createElement("span");
+      name.textContent = label;
+      box.append(cap, name);
+      row.append(box);
+    }
+    el.append(row);
+  }
+  if (s.browsers) {
+    const list = document.createElement("div");
+    list.className = "browsers";
+    const note = document.createElement("p");
+    note.className = "note";
+    note.id = "note";
+    const add = (label, message) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", () => { note.textContent = "Importing…"; send(message); });
+      list.append(b);
+    };
+    data.browsers.forEach((name, n) => add(name, { do: "import", index: n }));
+    add("From a bookmarks file (.html)", { do: "import" });
+    const how = document.createElement("p");
+    how.className = "hint";
+    how.textContent = "↑ and ↓ to choose, Return to import, → to skip.";
+    el.append(list, note, how);
+  }
+  host.append(el);
+  document.getElementById("dots").append(document.createElement("i"));
+});
+
+let at = 0;
+const show = (n) => {
+  at = Math.max(0, Math.min(steps.length - 1, n));
+  document.querySelectorAll(".step").forEach((el, i) => el.classList.toggle("is-on", i === at));
+  document.querySelectorAll(".dots i").forEach((el, i) => el.classList.toggle("is-on", i === at));
+  document.getElementById("back").disabled = at === 0;
+  document.getElementById("next").textContent = at === steps.length - 1 ? "Start browsing" : "Continue";
+  // On the bookmarks step, the first browser is ready for Return.
+  const first = document.querySelector(".step.is-on .browsers button");
+  if (first) first.focus();
+  else if (document.activeElement) document.activeElement.blur();
+};
+// ↑/↓ move between the browser buttons (WebKit's Tab only reaches text fields).
+const moveChoice = (delta) => {
+  const list = [...document.querySelectorAll(".step.is-on .browsers button")];
+  if (!list.length) return false;
+  const i = list.indexOf(document.activeElement);
+  list[(i + delta + list.length) % list.length].focus();
+  return true;
+};
+
+// The only way this page talks to the app: a message handler the app adds for this
+// page alone, and only while it's on screen.
+function send(message) {
+  window.webkit.messageHandlers.genz.postMessage(JSON.stringify(message));
+}
+// The app calls this with the import result.
+window.genzImported = (text) => { const n = document.getElementById("note"); if (n) n.textContent = text; };
+
+const next = () => (at === steps.length - 1 ? send({ do: "close" }) : show(at + 1));
+document.getElementById("next").addEventListener("click", next);
+document.getElementById("back").addEventListener("click", () => show(at - 1));
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const onButton = document.activeElement && document.activeElement.tagName === "BUTTON";
+  if (e.key === "Escape") send({ do: "close" });
+  else if (e.key === "ArrowRight" || (e.key === "Enter" && !onButton)) { e.preventDefault(); next(); }
+  else if (e.key === "ArrowLeft") show(at - 1);
+  else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && moveChoice(e.key === "ArrowDown" ? 1 : -1)) e.preventDefault();
+});
+show(0);
+</script>
+</body>
+</html>

@@ -270,3 +270,35 @@ The owner asked for these, plus picks from my recommended list.
 - History in memory: about 300 KB at most.
 - The hotkey costs nothing while idle.
 - Restored tabs cost nothing until opened, which saves memory compared with loading them all.
+
+## First-launch onboarding (requested by the owner)
+
+**Built**
+- `src/welcome.html` is a seven-step tour shown over the frosted home video on first launch:
+  - welcome;
+  - open anything;
+  - jump between tabs;
+  - command palette and settings;
+  - make home yours;
+  - bring your bookmarks, which imports right there;
+  - private tabs and the global key.
+- Every keycap shows the shortcut actually set, from the keys table and config.
+- Return or → goes forward, ← goes back, Esc skips. ↑/↓ choose a browser on the import step.
+- Finishing or skipping writes `~/.config/genz/welcomed`. ⌘K → "Welcome tour" replays it.
+- **A guarded page-to-app bridge**, which Settings will reuse:
+  - Only our own pages get the `genz` message handler, on their own configuration.
+  - Messages count only from the main frame at `https://app.genz.local`.
+  - Those pages can't navigate anywhere else: links open in a normal tab instead.
+  - The handler is removed when the page closes.
+
+**Tested**
+- Hallmark sloplint: 0 FAIL.
+- Impeccable contrast warnings fixed by raising the faint grey to #8e8e93.
+- Live with a throwaway HOME:
+  - the tour appears on first launch;
+  - steps advance and keycaps render (⌘E, ⌃⇥, ⌘1, ⇧⌘N, ⌃⌥Space);
+  - importing from the tour said "Imported 3 bookmarks";
+  - Esc closed the tour and the flag file was written.
+
+**Memory cost**
+- The tour's web view and its blur exist only while it's on screen, and are destroyed when it closes.
