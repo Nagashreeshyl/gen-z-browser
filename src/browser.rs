@@ -1135,6 +1135,11 @@ impl Browser {
             if key_down && iv.recording.borrow().is_some() {
                 browser.recorded(e);
                 std::ptr::null_mut()
+            } else if key_down && !iv.bar.isHidden() && e.keyCode() == KEY_ESCAPE {
+                // Esc always closes the bar, even when a page (Meet, say) took the
+                // keyboard focus from it and would otherwise get the key.
+                browser.hide_bar();
+                std::ptr::null_mut()
             } else if key_down && ctrl && e.keyCode() == KEY_TAB {
                 browser.cycle_step(flags.contains(NSEventModifierFlags::Shift));
                 std::ptr::null_mut()
@@ -1160,6 +1165,15 @@ impl Browser {
                 browser.run_action(i);
                 std::ptr::null_mut()
             } else if e.r#type() == NSEventType::LeftMouseDown {
+                // A click outside the bar closes it (the click still reaches the page).
+                if !iv.bar.isHidden() {
+                    let p = iv.root.convertPoint_fromView(e.locationInWindow(), None);
+                    let f = iv.bar.frame();
+                    let inside = p.x >= f.origin.x && p.x <= f.origin.x + f.size.width && p.y >= f.origin.y && p.y <= f.origin.y + f.size.height;
+                    if !inside {
+                        browser.hide_bar();
+                    }
+                }
                 browser.split_click(e.locationInWindow().x);
                 event.as_ptr()
             } else if key_down && bar_hidden && !iv.lock_screen.isHidden() && e.keyCode() == KEY_RETURN {
