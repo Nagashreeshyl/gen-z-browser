@@ -9,6 +9,7 @@
 mod browser;
 mod config;
 mod input;
+mod tabs;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -79,6 +80,8 @@ fn main() {
     // `browser` must outlive app.run(), which never returns, so it lives for the whole app.
     let browser = browser::Browser::new(&window, &cfg);
     app.setMainMenu(Some(&main_menu(mtm, &browser)));
+    // Kept in a variable so the monitor stays installed while the app runs.
+    let _key_monitor = browser::Browser::install_key_monitor(&browser);
 
     #[allow(deprecated)] // the replacement, `activate`, won't take focus from the terminal that launched us
     app.activateIgnoringOtherApps(true);
@@ -113,6 +116,11 @@ fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMe
             };
             // unsafe: menu targets are weak references; Browser lives as long as the app.
             unsafe { item.setTarget(target) };
+            // A menu item's tag is a spare number we can read back in the action:
+            // Cmd+1…9 all call selectTab:, which reads the digit from the tag.
+            if let Ok(n) = key.parse::<isize>() {
+                item.setTag(n);
+            }
             menu.addItem(&item);
         }
         let holder = NSMenuItem::new(mtm);
@@ -143,6 +151,16 @@ fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMe
             ("Forward", sel!(forward:), "]"),
             ("Reload", sel!(reloadPage:), "r"),
             ("Find in Page", sel!(findInPage:), "f"),
+            ("Switch Tab", sel!(switchTab:), "e"),
+            ("Tab 1", sel!(selectTab:), "1"),
+            ("Tab 2", sel!(selectTab:), "2"),
+            ("Tab 3", sel!(selectTab:), "3"),
+            ("Tab 4", sel!(selectTab:), "4"),
+            ("Tab 5", sel!(selectTab:), "5"),
+            ("Tab 6", sel!(selectTab:), "6"),
+            ("Tab 7", sel!(selectTab:), "7"),
+            ("Tab 8", sel!(selectTab:), "8"),
+            ("Tab 9", sel!(selectTab:), "9"),
         ],
     );
     bar

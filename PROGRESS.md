@@ -68,3 +68,40 @@
 - All tabs share one `WKWebViewConfiguration`, so they share cookies and WebKit's network process.
 - Each open tab is a live WKWebView until milestone 5 adds suspension.
 - The browser process measured 26 MB with one tab (the page's WebKit process is separate). No background tasks.
+
+## Milestone 3: Tab switcher and MRU
+
+**Built**
+- `src/tabs.rs`: pure tab logic.
+  - `Mru` keeps the most-recently-used order by tab ID. IDs never change, unlike positions.
+  - `filter` keeps tabs whose title or URL contains every typed word, ignoring case.
+- `Cmd+E` switcher: the command bar grows a list of up to 9 rows, numbered by tab position, with `•` on the current tab.
+  - Typing filters the list, `↑`/`↓` move (wrapping), `Return` opens and `Esc` closes.
+  - It opens with the previous tab selected, so `Cmd+E` then `Return` flips between your last two tabs.
+- `Ctrl+Tab` goes to the most recently used tab.
+  - Holding `Ctrl` and pressing `Tab` again steps further back; releasing `Ctrl` selects.
+  - `Ctrl+Shift+Tab` steps the other way.
+  - Tabs show while you step; MRU order only changes when you release `Ctrl`.
+- `Cmd+1`…`Cmd+9`: the tab at that position (the switcher's numbers).
+- `Cmd+W` now goes to the most recently used tab instead of the one before it.
+
+**Tested**
+- `cargo test`: 14 tests. New ones cover MRU touch, wrap both ways, the Ctrl+Tab toggle, removal, and filtering.
+- `cargo clippy --all-targets`: no warnings.
+- Live, with 3 tabs (DDG, example.com, rust-lang.org) and screenshots after each step:
+  - `Ctrl+Tab` → example.com; again → rust-lang.org.
+  - `Ctrl` held + `Tab` `Tab` → DDG.
+  - `Cmd+E` showed 3 rows with rust-lang.org preselected; typing "exa" left 1 row; `Return` → example.com.
+  - `Cmd+1` → DDG; `Cmd+W` → example.com (the most recently used).
+  - `Cmd+E` + `↓` `↓` wrapped to row 1; `Ctrl+Shift+Tab` → the oldest tab.
+
+**Not tested by me**
+- More than 9 tabs: the list scrolls with the selection.
+
+**Changes from SPEC.md**
+- `Ctrl+Tab` and the `Ctrl` release are caught by an `NSEvent` local monitor (the spec's milestone 8 mechanism), because a menu shortcut can't see a key being released. Other shortcuts still go through the menu until milestone 8.
+- "Suspended tabs are marked" in the switcher comes with milestone 5, which adds suspension.
+
+**Memory cost**
+- No new crates. The key monitor is a closure AppKit calls per key event; it costs nothing while idle.
+- The 9 switcher rows are created once and reused.
