@@ -51,7 +51,14 @@ pub fn detect() -> Vec<Found> {
     let mut found: Vec<Found> = browsers
         .iter()
         .map(|(name, folder, chromium)| (name, base.join(folder), chromium))
-        .filter(|(_, dir, _)| dir.exists())
+        // A real install has its "Local State" (Chromium) or profiles (Firefox); a folder
+        // macOS won't let us list counts too. Others are leftovers of an uninstalled
+        // browser (just helper files), which would only import nothing.
+        .filter(|(_, dir, chromium)| match std::fs::read_dir(dir) {
+            Ok(_) if **chromium => dir.join("Local State").exists(),
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) => is_denied(&e),
+        })
         .map(|(name, dir, chromium)| Found {
             name: name.to_string(),
             source: if *chromium { Source::Chromium(dir) } else { Source::Firefox(dir) },
@@ -73,8 +80,28 @@ fn profile_files(dir: &Path, file: &str) -> Result<Vec<PathBuf>, String> {
 }
 
 /// A readable message for a failed read. "Not permitted" means macOS's privacy guard.
+fn is_denied(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1)
+}
+
+/// If macOS won't let Gen Z read this browser's folder: the browser's name, where its
+/// bookmarks file is (the main profile's), and the file's name, for the Open window.
+pub fn protected(source: &Source) -> Option<(String, PathBuf, &'static str)> {
+    let (dir, file) = match source {
+        Source::Chromium(dir) => (dir, "Bookmarks"),
+        Source::Firefox(dir) => (dir, "places.sqlite"),
+        _ => return None,
+    };
+    std::fs::read_dir(dir).err().filter(is_denied)?;
+    let name = detect().into_iter().find(|f| &f.source == source).map(|f| f.name).unwrap_or_default();
+    // Chromium's main profile is "Default"; Firefox's profile folders have random names,
+    // so start in the folder that lists them.
+    let start = if file == "Bookmarks" { dir.join("Default").join(file) } else { dir.clone() };
+    Some((name, start, file))
+}
+
 fn denied(e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1) {
+    if is_denied(e) {
         "macOS didn't allow it. Allow Gen Z in System Settings → Privacy & Security, or export the bookmarks to a file and import that.".into()
     } else {
         format!("Couldn't read the bookmarks: {e}")
@@ -99,7 +126,13 @@ pub fn read(source: &Source) -> Result<Vec<Entry>, String> {
             }
             all
         }
-        Source::Html(path) => html(&file_text(path)?),
+        // A file you picked: Firefox's database, a Chromium "Bookmarks" file (JSON), or
+        // an exported .html / Safari .zip.
+        Source::Html(path) if path.file_name().is_some_and(|n| n == "places.sqlite") => firefox(path)?,
+        Source::Html(path) => {
+            let text = file_text(path)?;
+            if text.trim_start().starts_with('{') { chromium(&text)? } else { html(&text) }
+        }
         Source::Safari(path) => safari(path)?,
     };
     // Only web pages: no javascript: bookmarklets or browser-internal pages.
@@ -309,5 +342,14 @@ mod tests {
         let entries = read(&Source::Html(zip)).unwrap();
         assert_eq!(entries, vec![Entry { url: "https://example.com/".into(), title: "Example".into() }]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picked_chromium_bookmarks_file_is_read_as_json() {
+        let path = std::env::temp_dir().join(format!("genz-test-{}-Bookmarks", std::process::id()));
+        std::fs::write(&path, r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"A","url":"https://a.com/"}]}}}"#).unwrap();
+        let got = read(&Source::Html(path.clone())).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(got, vec![Entry { url: "https://a.com/".into(), title: "A".into() }]);
     }
 }

@@ -2413,6 +2413,15 @@ impl Browser {
             None => pick_file(self.mtm(), ANY).map(import::Source::Html),
         }?;
         let mut result = import::read(&source);
+        // macOS protects other browsers' folders (Chrome, Edge, Brave… since macOS 15):
+        // open their bookmarks file in the Open window, where choosing it allows it.
+        if result.is_err()
+            && let Some((name, start, file)) = import::protected(&source)
+        {
+            let message = format!("macOS protects {name}'s files. Choose the file named “{file}” (already selected) and click Open, so Gen Z can read it once");
+            let picked = pick_file_in(self.mtm(), &message, Some(&start))?;
+            result = import::read(&import::Source::Html(picked));
+        }
         // macOS keeps Safari's own file private: go straight to picking its export.
         if result.is_err() && matches!(source, import::Source::Safari(_)) {
             let message = "Safari keeps its bookmarks private. In Safari choose File → Export → Browsing Data, then choose the .zip here";
@@ -3578,10 +3587,21 @@ fn import_list(query: &str) -> Vec<Item> {
 
 /// The standard macOS "Open" sheet, for an exported bookmarks file.
 fn pick_file(mtm: objc2::MainThreadMarker, message: &str) -> Option<PathBuf> {
+    pick_file_in(mtm, message, None)
+}
+
+/// The Open window, starting in `start` (a folder, or a file to have it selected).
+/// A file you choose here may be read even inside another app's folder that macOS
+/// protects: choosing it is your permission.
+fn pick_file_in(mtm: objc2::MainThreadMarker, message: &str, start: Option<&std::path::Path>) -> Option<PathBuf> {
     let panel = objc2_app_kit::NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
+    panel.setShowsHiddenFiles(true);
     panel.setMessage(Some(&NSString::from_str(message)));
+    if let Some(start) = start {
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(&start.to_string_lossy()))));
+    }
     // runModal waits until the person picks a file or cancels; 1 means "Open".
     (panel.runModal() == 1).then(|| panel.URL()?.path().map(|p| PathBuf::from(p.to_string())))?
 }
