@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- A terminal tab. xterm.js (MIT, in this folder) draws the screen; the shell itself
+     runs in Rust (terminal.rs). Keys go to Rust as messages; output comes back through
+     genzWrite. This page never loads anything from the network. -->
+<style>
+/*XTERM_CSS*/
+:root { --bg: #0b0b0c; }
+html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+#screen { position: absolute; inset: 12px 14px; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<script>/*XTERM_JS*/</script>
+<script>/*FIT_JS*/</script>
+<script>
+const term = new Terminal({
+  fontFamily: '"SF Mono", Menlo, monospace',
+  fontSize: 13,
+  lineHeight: 1.15,
+  cursorBlink: true,
+  macOptionIsMeta: true,
+  scrollback: 5000,
+  theme: {
+    background: "#0b0b0c", foreground: "#e5e5e7", cursor: "#f5f5f7", cursorAccent: "#0b0b0c",
+    selectionBackground: "#48484a",
+  },
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById("screen"));
+const post = (m) => webkit.messageHandlers.genzTerm.postMessage(JSON.stringify(m));
+term.onData((text) => post({ input: text }));
+term.onTitleChange((title) => post({ title }));
+const resize = () => {
+  fit.fit();
+  post({ cols: term.cols, rows: term.rows });
+};
+new ResizeObserver(resize).observe(document.body);
+// Output from the shell comes as base64, so any bytes survive the trip. The app first
+// replays everything the shell printed so far (genzReplay), then sends new output.
+let replayed = false;
+const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+window.genzWrite = (b64) => replayed && term.write(bytes(b64));
+window.genzReplay = (b64) => {
+  term.reset();
+  term.write(bytes(b64));
+  replayed = true;
+};
+window.genzFocus = () => term.focus();
+resize();
+term.focus();
+post({ ready: true });
+</script>
+</body>
+</html>

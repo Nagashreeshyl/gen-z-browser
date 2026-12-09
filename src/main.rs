@@ -18,6 +18,7 @@ mod input;
 mod keys;
 mod store;
 mod tabs;
+mod terminal;
 mod zoom;
 
 use objc2::rc::Retained;

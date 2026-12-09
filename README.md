@@ -17,7 +17,7 @@
 
 [![Download Gen Z for macOS](https://img.shields.io/badge/Download-Gen%20Z%20for%20macOS-black?style=for-the-badge&logo=apple)](https://github.com/Nagashreeshyl/gen-z-browser/releases/latest/download/Gen-Z.dmg)
 
-<sub>Version 1.0.1 · Universal (Apple silicon and Intel) · About 2 MB</sub>
+<sub>Version 1.1.0 · Universal (Apple silicon and Intel) · About 2 MB</sub>
 
 </div>
 
@@ -47,6 +47,8 @@ There's no toolbar and no tab bar. Press a key, type, press Return.
 | ⌃Tab | Flip back to your last tab |
 | ⌘K | Command palette: every action, by name |
 | ⌥→ ⌥← | Split screen, and move between the two sides |
+| ⌃1 ⌃2 ⌃3 | Personal, Work and Dev spaces (⌘⇧S lists them) |
+| ⌃` | New terminal tab |
 | ⌘D, ⌘B | Bookmark this page, search bookmarks |
 | ⌘⇧N | Private tab that locks with Touch ID |
 | ⌘⇧L | Sign in with a saved password |
@@ -67,6 +69,8 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 
 ## What's inside
 
+- **Spaces for Personal, Work and Dev.** Each space has its own tabs and its own logins, so your work and personal accounts stay signed in side by side. A space you're not in uses no memory.
+- **Terminal tabs.** Your own shell in a tab, beside your web pages: ⌃` or `/t`. It keeps running while you're elsewhere.
 - **Your home is a video.** Copy a YouTube link, a video file or a wallpaper page, then press ⌘V on the home page.
 - **Search as you type** with Google suggestions, plus your own tabs, bookmarks and history. Slash commands search sites directly: `/yt lofi`, `/gh rust`, `/ch question`.
 - **Passwords in your Keychain.** Sign in once and Gen Z offers to save the password; ⌘⇧L fills it next time. Add the emails you sign up with, and one key fills a whole sign-up form.
@@ -82,7 +86,8 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 
 | Version | Released | Download |
 | --- | --- | --- |
-| **1.0.1** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.0.1/Gen-Z.dmg) |
+| **1.1.0** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.1.0/Gen-Z.dmg) |
+| 1.0.1 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.0.1/Gen-Z.dmg) |
 | 1.0.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.0.0/Gen-Z.dmg) |
 
 What changed in each version is in the [changelog](CHANGELOG.md) and on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases).
@@ -107,4 +112,4 @@ cargo run --release
 
 ## License
 
-[MIT](LICENSE) © 2026 Naga Shreeshyl K S. The video in the screenshots is *Big Buck Bunny* © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+[MIT](LICENSE) © 2026 Naga Shreeshyl K S. Terminal tabs use [xterm.js](https://xtermjs.org) (MIT). The video in the screenshots is *Big Buck Bunny* © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

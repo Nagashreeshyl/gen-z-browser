@@ -45,6 +45,7 @@ use crate::input;
 use crate::keys::{self, Shortcut};
 use crate::store::{self, Bookmarks, Entry, History};
 use crate::tabs::{self, Mru, TabId};
+use crate::terminal::{self, Terminal};
 use crate::accounts;
 use crate::passwords;
 use crate::zoom::{self, Zooms};
@@ -133,6 +134,14 @@ const READER_JS: &str = include_str!("reader.js");
 const FILL_JS: &str = include_str!("fill.js");
 const CAPTURE_JS: &str = include_str!("capture.js");
 const PIP_JS: &str = include_str!("pip.js");
+/// The terminal page and the xterm.js files it's assembled from (see term_page).
+const TERM_HTML: &str = include_str!("term/term.html");
+const XTERM_JS: &str = include_str!("term/xterm.js");
+const XTERM_CSS: &str = include_str!("term/xterm.css");
+const FIT_JS: &str = include_str!("term/addon-fit.js");
+/// Terminal pages load at this address. Only a page here, in a terminal tab, may type
+/// into a shell.
+const TERM_HOST: &str = "terminal.genz.local";
 
 /// The spaces, in Ctrl+1, Ctrl+2, Ctrl+3 order. Each has its own tabs and its own
 /// cookies and logins, so you can be signed in to two accounts of one site at once.
@@ -164,6 +173,9 @@ struct Tab {
     private: bool,
     /// A private tab you left: covered until Touch ID (or your password) opens it.
     locked: Cell<bool>,
+    /// A terminal tab's shell, once started. It keeps running while the tab is off
+    /// screen; closing the tab ends it.
+    term: RefCell<Option<Terminal>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -249,6 +261,9 @@ pub struct Ivars {
     away: RefCell<Vec<Away>>,
     /// Each space's configuration: a copy of `web_config` with the space's cookie store.
     space_configs: Vec<Retained<WKWebViewConfiguration>>,
+    /// Terminal tabs' configuration. Only it has the `genzTerm` message handler, which
+    /// types into a shell, so no web page can ever reach that handler.
+    term_config: Retained<WKWebViewConfiguration>,
 }
 
 /// One list row: a rounded highlight with a lead, title and right-hand note.
@@ -376,6 +391,18 @@ define_class!(
                 self.hide_bar();
                 self.show(id);
             }
+        }
+
+        #[unsafe(method(newTerminal:))]
+        fn new_terminal_action(&self, _sender: Option<&AnyObject>) {
+            self.new_terminal();
+        }
+
+        /// Sent from a terminal's reading thread (through performSelectorOnMainThread)
+        /// when its shell printed something.
+        #[unsafe(method(terminalOutput:))]
+        fn terminal_output_action(&self, _sender: Option<&AnyObject>) {
+            self.terminal_output();
         }
 
         #[unsafe(method(spacePersonal:))]
@@ -507,11 +534,15 @@ define_class!(
         #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
         fn create_web_view(
             &self,
-            _opener: &WKWebView,
+            opener: &WKWebView,
             config: &WKWebViewConfiguration, // WebKit requires the new view to use this one
             _action: &WKNavigationAction,
             _features: &WKWindowFeatures,
         ) -> *mut WKWebView {
+            // A terminal page never opens windows: the new one would get its handler.
+            if self.is_terminal(opener) {
+                return std::ptr::null_mut();
+            }
             // A popup from a private tab uses the private tab's storage, so it's private too.
             // unsafe: plain property getters, marked unsafe by the binding.
             let private = unsafe { !config.websiteDataStore().isPersistent() };
@@ -534,6 +565,18 @@ define_class!(
             action: &WKNavigationAction,
             decide: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
+            // A terminal page stays a terminal page: a link in it opens in a new tab.
+            if self.is_terminal(view) {
+                // unsafe: plain property getters on a valid object.
+                let url = unsafe { action.request().URL() };
+                let ours = url.as_ref().and_then(|u| u.host()).is_some_and(|h| h.to_string() == TERM_HOST);
+                if !ours && let Some(url) = url.and_then(|u| u.absoluteString()) {
+                    let config = self.config();
+                    load(&self.add_tab(&config, false), &url.to_string());
+                }
+                decide.call((if ours { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
+                return;
+            }
             // Our own pages may never navigate away: a link in them opens in a new tab,
             // so no web page can ever load where the app's message channel is.
             if self.is_panel(view) {
@@ -632,8 +675,11 @@ define_class!(
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn message(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
             // unsafe: a plain getter.
-            if unsafe { message.name() }.to_string() == "genzPassword" {
+            let name = unsafe { message.name() }.to_string();
+            if name == "genzPassword" {
                 self.password_message(message);
+            } else if name == "genzTerm" {
+                self.terminal_message(message);
             } else {
                 self.panel_message(message);
             }
@@ -795,6 +841,14 @@ impl Browser {
             web_config: base,
             space: Cell::new(0),
             away: RefCell::new(SPACES.iter().map(|_| Away::default()).collect()),
+            term_config: {
+                // unsafe: a plain constructor and setter. Terminal pages keep nothing on disk.
+                unsafe {
+                    let config = WKWebViewConfiguration::new(mtm);
+                    config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+                    config
+                }
+            },
         });
         // unsafe: calling NSObject's `init` on our freshly allocated object, as every
         // Objective-C object must be initialized once before use.
@@ -813,6 +867,13 @@ impl Browser {
                 ProtocolObject::from_ref(&*this),
                 &WKContentWorld::defaultClientWorld(mtm),
                 &NSString::from_str("genzPassword"),
+            );
+        }
+        // unsafe: a plain getter, then registers `this` for terminal pages' messages.
+        unsafe {
+            this.ivars().term_config.userContentController().addScriptMessageHandler_name(
+                ProtocolObject::from_ref(&*this),
+                &NSString::from_str("genzTerm"),
             );
         }
         this.restore_session();
@@ -980,6 +1041,7 @@ impl Browser {
             title: RefCell::new(entry.title),
             private,
             locked: Cell::new(false),
+            term: RefCell::new(None),
         });
         id
     }
@@ -1031,6 +1093,12 @@ impl Browser {
             let Some(tab) = tabs.iter().find(|t| t.id == *shown) else { continue };
             let existing = tab.view.borrow().clone();
             let view = existing.unwrap_or_else(|| {
+                let folder = terminal::folder_of(&tab.url.borrow());
+                if let Some(folder) = folder {
+                    let view = self.terminal_view(tab, &folder);
+                    *tab.view.borrow_mut() = Some(view.clone());
+                    return view;
+                }
                 let config = if tab.private { make_config(self.mtm(), true) } else { self.config() };
                 let view = self.make_web_view(&config);
                 load(&view, &tab.url.borrow());
@@ -1265,6 +1333,9 @@ impl Browser {
         let mut private = true;
         for tab in iv.tabs.borrow().iter() {
             if tab.view.borrow().as_deref().is_some_and(|v| std::ptr::eq(v, view)) {
+                if tab.term.borrow().is_some() {
+                    return; // a terminal keeps its own address and title
+                }
                 *tab.url.borrow_mut() = url.clone();
                 *tab.title.borrow_mut() = title.clone();
                 private = tab.private;
@@ -1310,6 +1381,110 @@ impl Browser {
         iv.space.set(space);
         let back = std::mem::take(&mut iv.away.borrow_mut()[space]);
         self.put_space(back);
+    }
+
+    // ---------- terminal tabs ----------
+
+    /// Ctrl+` or /t: a terminal tab in your home folder (in the Dev space: ~/projects,
+    /// if you have it).
+    fn new_terminal(&self) {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let projects = home.join("projects");
+        let folder = if SPACES[self.ivars().space.get()].0 == "Dev" && projects.is_dir() { projects } else { home };
+        self.hide_bar();
+        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+        let entry = Entry { url: terminal::address(&folder), title: format!("Terminal in {name}") };
+        let id = self.push_tab(None, entry, false);
+        self.show(id);
+    }
+
+    fn is_terminal(&self, view: &WKWebView) -> bool {
+        self.ivars()
+            .tabs
+            .borrow()
+            .iter()
+            .any(|t| {
+                terminal::folder_of(&t.url.borrow()).is_some()
+                    && t.view.borrow().as_deref().is_some_and(|v| std::ptr::eq(v, view))
+            })
+    }
+
+    /// A terminal tab's view: starts its shell if it isn't running yet, and loads the
+    /// terminal page, which asks for the screen so far once it's ready.
+    fn terminal_view(&self, tab: &Tab, folder: &std::path::Path) -> Retained<WKWebView> {
+        if tab.term.borrow().is_none() {
+            // The browser object lives as long as the app (main keeps it), so its address
+            // stays valid for the reading thread.
+            let address = self as *const Self as usize;
+            let wake = move || {
+                // unsafe: performSelectorOnMainThread may be called from any thread; it only
+                // queues `terminalOutput:` to run later on the main thread.
+                unsafe {
+                    let this = &*(address as *const AnyObject);
+                    let _: () = msg_send![this, performSelectorOnMainThread: sel!(terminalOutput:),
+                        withObject: std::ptr::null_mut::<AnyObject>(), waitUntilDone: false];
+                }
+            };
+            match Terminal::start(folder, wake) {
+                Ok(term) => *tab.term.borrow_mut() = Some(term),
+                Err(e) => self.toast(&e),
+            }
+        }
+        let view = self.make_web_view(&self.ivars().term_config);
+        let base = NSURL::URLWithString(&NSString::from_str(&format!("https://{TERM_HOST}/")));
+        // unsafe: loads our own page from a string; nothing is fetched from that address.
+        unsafe { view.loadHTMLString_baseURL(&NSString::from_str(&term_page()), base.as_deref()) };
+        view
+    }
+
+    /// New output from shells: draws it in terminals on screen; the rest is kept and
+    /// drawn when you open them.
+    fn terminal_output(&self) {
+        let iv = self.ivars();
+        for tab in iv.tabs.borrow().iter() {
+            let Some(term) = tab.term.borrow_mut().as_mut().map(Terminal::take_output) else { continue };
+            if let (false, Some(view)) = (term.is_empty(), tab.view.borrow().as_ref()) {
+                self.run_js(view, &format!("genzWrite('{}')", base64(&term)), |_| {});
+            }
+        }
+        for away in iv.away.borrow().iter() {
+            for tab in &away.tabs {
+                if let Some(term) = tab.term.borrow_mut().as_mut() {
+                    term.take_output();
+                }
+            }
+        }
+    }
+
+    /// A message from a terminal page: keys typed, its new size, a title, or "ready".
+    fn terminal_message(&self, message: &WKScriptMessage) {
+        // unsafe: plain property getters on a valid message.
+        let (view, frame, body) = unsafe { (message.webView(), message.frameInfo(), message.body()) };
+        // unsafe: plain property getters.
+        let from_terminal = unsafe { frame.isMainFrame() && frame.securityOrigin().host().to_string() == TERM_HOST };
+        let (Some(view), Some(text)) = (view, body.downcast::<NSString>().ok().filter(|_| from_terminal)) else {
+            return;
+        };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text.to_string()) else { return };
+        let tabs = self.ivars().tabs.borrow();
+        let Some(tab) = tabs.iter().find(|t| t.view.borrow().as_deref().is_some_and(|v| std::ptr::eq(v, &*view)))
+        else {
+            return;
+        };
+        let term = tab.term.borrow();
+        let Some(term) = term.as_ref() else { return };
+        if let Some(input) = msg["input"].as_str() {
+            term.write(input.as_bytes());
+        }
+        if let (Some(cols), Some(rows)) = (msg["cols"].as_u64(), msg["rows"].as_u64()) {
+            term.resize(cols.min(1000) as u16, rows.min(1000) as u16);
+        }
+        if let Some(title) = msg["title"].as_str().filter(|t| !t.trim().is_empty()) {
+            *tab.title.borrow_mut() = title.to_string();
+        }
+        if msg["ready"].as_bool() == Some(true) {
+            self.run_js(&view, &format!("genzReplay('{}')", base64(&term.past)), |_| {});
+        }
     }
 
     // ---------- spaces ----------
@@ -2237,7 +2412,13 @@ impl Browser {
                 Item {
                     lead: (i + 1).to_string(),
                     title: if title.is_empty() { url.clone() } else { title.clone() },
-                    trail: if tabs[i].private { "Private".into() } else { zoom::site(url).unwrap_or_default() },
+                    trail: if tabs[i].private {
+                        "Private".into()
+                    } else if terminal::folder_of(url).is_some() {
+                        "Terminal".into()
+                    } else {
+                        zoom::site(url).unwrap_or_default()
+                    },
                     pick: Some(Pick::Tab(tabs[i].id)),
                 }
             })
@@ -2498,6 +2679,7 @@ impl Browser {
                 self.hide_bar();
                 self.import_bookmarks(which);
             }
+            None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim() == "/t" => self.new_terminal(),
             None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim_start().starts_with("/s ") => {
                 let name = text.trim_start()[3..].trim().to_lowercase();
                 match SPACES.iter().position(|(n, _)| n.to_lowercase().starts_with(&name)) {
@@ -2620,6 +2802,7 @@ fn tab_text(t: &Tab) -> (String, String) {
         return ("Private tab (locked)".into(), String::new());
     }
     match t.view.borrow().as_ref() {
+        _ if terminal::folder_of(&t.url.borrow()).is_some() => (t.title.borrow().clone(), t.url.borrow().clone()),
         Some(v) if !url_of(v).is_empty() => (title_of(v), url_of(v)),
         _ => (t.title.borrow().clone(), t.url.borrow().clone()),
     }
@@ -2692,6 +2875,16 @@ fn make_config(mtm: objc2::MainThreadMarker, private: bool) -> Retained<WKWebVie
         }
         config
     }
+}
+
+/// The terminal page with xterm.js put inside it, so it loads nothing from the network.
+fn term_page() -> String {
+    TERM_HTML.replace("/*XTERM_CSS*/", XTERM_CSS).replace("/*XTERM_JS*/", XTERM_JS).replace("/*FIT_JS*/", FIT_JS)
+}
+
+/// Bytes as base64 text, using Foundation's own encoder.
+fn base64(bytes: &[u8]) -> String {
+    NSData::with_bytes(bytes).base64EncodedStringWithOptions(objc2_foundation::NSDataBase64EncodingOptions(0)).to_string()
 }
 
 /// A space's tab configuration: a copy of `base` with the space's own cookie store.

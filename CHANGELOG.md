@@ -2,6 +2,12 @@
 
 Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases), each with its own `Gen-Z.dmg`.
 
+## v1.1.0 (9 December 2026)
+
+- **Spaces.** Personal, Work and Dev, each with its own tabs and its own logins, so two accounts of one site can be signed in at once. Ctrl+1, Ctrl+2 and Ctrl+3 switch spaces, ⌘⇧S opens a space picker, and `/s work` in the command bar works too. When you leave a space, its pages close and give their memory back; the tab you were on reloads when you return.
+- **Terminal tabs.** Ctrl+` (or `/t`) opens your shell in a tab, next to your web pages. In the Dev space it starts in ~/projects. A terminal keeps running when you switch to another tab or space, and ⌘W ends it.
+- "Clear website data" in Settings now clears every space.
+
 ## v1.0.1 (9 December 2026)
 
 - Safari bookmarks import: Safari's export (File → Export → Browsing Data) is a .zip, and Gen Z now reads the bookmarks straight from it.

@@ -402,3 +402,28 @@ The owner tested the installed app and asked for these. ⌘, did nothing in it o
 - **YouTube ads:** `youtube.js` covers the player with the video's thumbnail and a "Skipping ad" label while `.ad-showing` is set, mutes and skips the ad, and lifts the cover once the real video is playing. A MutationObserver on the player's class reacts at once; a 100 ms interval is the backup. I also tried removing the ad list from YouTube's video data; YouTube then stalled every video on a spinner, so I removed that approach.
 - **Couldn't test:** YouTube doesn't serve an ad every time, so in the final run no ad came; all three test videos started within about 2 seconds.
 - **Memory:** one small script on YouTube pages only; no new dependency.
+
+## v1.1.0: Spaces and terminal tabs
+
+**Spaces**
+- Three spaces: Personal, Work and Dev. Each has its own tab list, MRU order and current tab, kept in an `Away` struct while the space isn't in front. All existing tab code (the switcher, ⌘1–9, Ctrl+Tab, closing tabs) works unchanged on the space in front.
+- Each space has its own cookie and login store: a copy of the shared tab configuration with `WKWebsiteDataStore::dataStoreForIdentifier` (macOS 14+; on macOS 13 the spaces share logins). Personal keeps the default store, so existing logins stay there.
+- Leaving a space destroys its web views; only address and title are kept. Coming back reloads only the tab you were on.
+- Each space's tabs are saved in their own file: `session.tsv` for Personal (so old sessions open there), then `session-1.tsv` and `session-2.tsv`; `space` holds the space in front.
+- Shortcuts: Ctrl+1/2/3, ⌘⇧S for the picker, and `/s <name>` in the bar. "Clear website data" now clears all three stores.
+- Tested live: switching, the picker, and the switcher only listing the front space's tabs. A cookie set on httpbin.org in Personal was absent in Work, and sessions were saved per space.
+
+**Terminal tabs**
+- `terminal.rs`: `portable-pty` runs the login shell on a pseudo-terminal. A reader thread buffers output and wakes the main thread with `performSelectorOnMainThread` (no timers, so idle costs no CPU). The last 1 MB of output is kept to redraw a terminal whose view was closed.
+- xterm.js 6 and its fit add-on (MIT) are bundled into the page (`src/term/`), so nothing loads from the network. Keys go to Rust over a `genzTerm` handler that only the terminal configuration has, and only pages at `terminal.genz.local` in a terminal tab are listened to. Terminal pages can't navigate or open windows.
+- Ctrl+\` or `/t` opens one; in Dev it starts in ~/projects. A terminal is saved in the session as `genz-terminal:<folder>` and reopens there with a fresh shell.
+- Tested: `cargo test` runs a real shell and reads its output. Live: pwd, ls, colours, vim (Escape works), Ctrl+C, output that arrived while on another tab and in another space, and ⌘W ends the shell.
+
+**Changes from SPEC.md**
+- The spaces are ordered Personal, Work, Dev (the spec lists Work first) so that existing tabs land in space 1. Per-space accent colours, search engines and slash commands are not built.
+- Terminal: no `alacritty_terminal`. Replaying the saved output into a new xterm.js view rebuilds the screen with much less code. The Asleep and Frozen levels, profiles, snippets and per-program memory aren't built; they belong with the memory popup (Milestone 5, still stashed). The terminal's current folder isn't tracked, so a restored terminal opens in the folder it started in.
+- Option+←/→/↑ stay split-screen keys, so they don't reach the shell (word jumps there need Esc+B/F).
+
+**Memory**
+- Spaces: less than before, since a space you leave closes all its pages.
+- `portable-pty`: small, with no background work. Each terminal costs one reader thread plus one WebKit page for xterm.js (about 30–50 MB while it's on screen in this space). The binary grows by about 0.5 MB for xterm.js.

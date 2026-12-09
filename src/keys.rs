@@ -34,6 +34,7 @@ pub const ACTIONS: &[Action] = &[
     a("close_tab", "Close tab", "closeTab:", "cmd+w", "Tabs", "Close the tab and go back to the one you used before it."),
     a("switch_tab", "Switch tab", "switchTab:", "cmd+e", "Tabs", "Search your open tabs by title or address. Return twice flips between your last two tabs."),
     a("private_tab", "New private tab", "newPrivateTab:", "cmd+shift+n", "Tabs", "A tab that saves no history or cookies. It locks with Touch ID when you leave it."),
+    a("terminal", "New terminal", "newTerminal:", "ctrl+`", "Tabs", "A terminal tab with your shell. In the Dev space it opens in ~/projects. You can also type /t."),
     a("tab_1", "Go to tab 1", "selectTab:", "cmd+1", "Tabs", "Cmd+1 to Cmd+9 jump straight to that tab, numbered as in the switcher."),
     a("tab_2", "Go to tab 2", "selectTab:", "cmd+2", "Tabs", ""),
     a("tab_3", "Go to tab 3", "selectTab:", "cmd+3", "Tabs", ""),
