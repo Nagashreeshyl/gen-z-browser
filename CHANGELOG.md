@@ -2,6 +2,17 @@
 
 Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases), each with its own `Gen-Z.dmg`.
 
+## v1.3.0 (9 December 2026)
+
+- **Make your own spaces.** ⌘⇧S, type a new name and pick "Create space". Each new space gets its own tabs, its own logins and its own colour. ⌘⌫ twice deletes one.
+- **Space name in the corner.** The bottom-right shows the space you're in, in its colour. Click it to switch.
+- **Video calls.** Google Meet and other calls can use your camera and microphone. macOS asks once for Gen Z, then Gen Z asks once per site.
+- **Far fewer Keychain prompts.** Saved passwords now live in one encrypted file whose key is in the Keychain, so an update asks once instead of once per password. Gen Z also hands WebKit its encryption key, which stops the repeating "Gen Z WebCrypto Master Key" prompt on WhatsApp Web. Older saved passwords move over the first time you use them.
+- **Better sign-in (⌘⇧L).** Handles sites that ask for your email, then the password on the next screen (Google, Microsoft and others).
+- **Memory popup:** Return now puts the selected tab to sleep; ⌘Return opens it.
+- **YouTube:** no more empty black box on the home page where an ad was hidden, and the ad cover now says the video starts in a few seconds.
+- Fixed: Esc or a click outside now always closes the bar, even when a page like Meet took the keyboard focus.
+
 ## v1.2.0 (9 December 2026)
 
 - **Memory popup (⌘⇧M).** Every tab and terminal in every space with its memory, heaviest first. Return puts one to sleep, ⌘Return opens it, ⌘⌫ closes it, and the first row puts every background tab to sleep at once.

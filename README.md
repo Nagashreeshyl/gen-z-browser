@@ -17,7 +17,7 @@
 
 [![Download Gen Z for macOS](https://img.shields.io/badge/Download-Gen%20Z%20for%20macOS-black?style=for-the-badge&logo=apple)](https://github.com/Nagashreeshyl/gen-z-browser/releases/latest/download/Gen-Z.dmg)
 
-<sub>Version 1.2.0 · Universal (Apple silicon and Intel) · About 2 MB</sub>
+<sub>Version 1.3.0 · Universal (Apple silicon and Intel) · About 2 MB</sub>
 
 </div>
 
@@ -47,7 +47,7 @@ There's no toolbar and no tab bar. Press a key, type, press Return.
 | ⌃Tab | Flip back to your last tab |
 | ⌘K | Command palette: every action, by name |
 | ⌥→ ⌥← | Split screen, and move between the two sides |
-| ⌃1 ⌃2 ⌃3 | Personal, Work and Dev spaces (⌘⇧S lists them) |
+| ⌃1 ⌃2 ⌃3 | Your first three spaces (⌘⇧S lists them and makes new ones) |
 | ⌃` | New terminal tab |
 | ⌘; | Link hints: click any link by typing its letters |
 | ⌘⇧M | Memory: every tab's memory, and put tabs to sleep |
@@ -72,11 +72,11 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 
 ## What's inside
 
-- **Spaces for Personal, Work and Dev.** Each space has its own tabs and its own logins, so your work and personal accounts stay signed in side by side. A space you're not in uses no memory.
+- **Spaces.** Personal, Work and Dev to start, and any you create with ⌘⇧S. Each has its own tabs, logins and colour, so your accounts stay signed in side by side; the corner shows which one you're in. A space you're not in uses no memory.
 - **Terminal tabs.** Your own shell in a tab, beside your web pages: ⌃` or `/t`. It keeps running while you're elsewhere.
 - **Your home is a video.** Copy a YouTube link, a video file or a wallpaper page, then press ⌘V on the home page.
 - **Search as you type** with Google suggestions, plus your own tabs, bookmarks and history. Slash commands search sites directly: `/yt lofi`, `/gh rust`, `/ch question`.
-- **Passwords in your Keychain.** Sign in once and Gen Z offers to save the password; ⌘⇧L fills it next time. Add the emails you sign up with, and one key fills a whole sign-up form.
+- **Passwords, encrypted.** Sign in once and Gen Z offers to save the password; ⌘⇧L fills it next time, even on two-step sign-ins. Add the emails you sign up with, and one key fills a whole sign-up form.
 - **Fewer ads.** Known ad and tracker sites are blocked, YouTube video ads are skipped, and sponsored boxes are hidden.
 - **Private tabs** keep no history or cookies, and lock behind Touch ID when you switch away.
 - **Bring your bookmarks** from Chrome, Brave, Edge, Arc, Vivaldi, Firefox, Safari (its exported .zip) or any exported file.
@@ -90,7 +90,8 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 
 | Version | Released | Download |
 | --- | --- | --- |
-| **1.2.0** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.2.0/Gen-Z.dmg) |
+| **1.3.0** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.0/Gen-Z.dmg) |
+| 1.2.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.2.0/Gen-Z.dmg) |
 | 1.1.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.1.0/Gen-Z.dmg) |
 | 1.0.1 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.0.1/Gen-Z.dmg) |
 | 1.0.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.0.0/Gen-Z.dmg) |
@@ -113,7 +114,7 @@ cargo run --release
 
 - Gen Z has no accounts and no analytics, and it sends nothing about you anywhere.
 - What you type in the command bar goes to Google only to get suggestions, and never from a private tab.
-- Passwords stay in your Mac's Keychain.
+- Passwords stay on your Mac, in an encrypted file whose key is in your Keychain.
 
 ## License
 
