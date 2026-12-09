@@ -1418,11 +1418,19 @@ impl Browser {
 
     /// Runs an import and returns what to tell the person (None if they cancelled).
     fn import_from(&self, which: Option<usize>) -> Option<String> {
+        const ANY: &str = "Choose a bookmarks file exported from another browser (.html, or Safari's .zip)";
         let source = match which {
             Some(i) => import::detect().into_iter().nth(i).map(|f| f.source),
-            None => pick_file(self.mtm()).map(import::Source::Html),
+            None => pick_file(self.mtm(), ANY).map(import::Source::Html),
         }?;
-        Some(match import::read(&source) {
+        let mut result = import::read(&source);
+        // macOS keeps Safari's own file private: go straight to picking its export.
+        if result.is_err() && matches!(source, import::Source::Safari(_)) {
+            let message = "Safari keeps its bookmarks private. In Safari choose File → Export → Browsing Data, then choose the .zip here";
+            let file = pick_file(self.mtm(), message)?;
+            result = import::read(&import::Source::Html(file));
+        }
+        Some(match result {
             Ok(entries) => {
                 let found = entries.len();
                 let added = self.ivars().bookmarks.borrow_mut().import(entries);
@@ -2465,7 +2473,7 @@ fn tab_text(t: &Tab) -> (String, String) {
 fn import_list(query: &str) -> Vec<Item> {
     let found = import::detect();
     let mut pairs: Vec<(String, String)> = found.iter().map(|f| (f.name.clone(), String::new())).collect();
-    pairs.push(("From a bookmarks file (.html)".into(), "exported safari".into()));
+    pairs.push(("From a bookmarks file (.html or Safari .zip)".into(), "exported safari zip".into()));
     tabs::filter(&pairs, query)
         .into_iter()
         .map(|i| Item {
@@ -2478,11 +2486,11 @@ fn import_list(query: &str) -> Vec<Item> {
 }
 
 /// The standard macOS "Open" sheet, for an exported bookmarks file.
-fn pick_file(mtm: objc2::MainThreadMarker) -> Option<PathBuf> {
+fn pick_file(mtm: objc2::MainThreadMarker, message: &str) -> Option<PathBuf> {
     let panel = objc2_app_kit::NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
-    panel.setMessage(Some(&NSString::from_str("Choose a bookmarks file exported from another browser")));
+    panel.setMessage(Some(&NSString::from_str(message)));
     // runModal waits until the person picks a file or cancels; 1 means "Open".
     (panel.runModal() == 1).then(|| panel.URL()?.path().map(|p| PathBuf::from(p.to_string())))?
 }

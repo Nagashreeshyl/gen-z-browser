@@ -395,3 +395,10 @@ The owner tested the installed app and asked for these. ⌘, did nothing in it o
 - `security-framework` and `-sys` are thin bindings to the system Keychain library, which run only on save or fill.
 - The suggestion requests are small JSON fetches, one per keystroke.
 - The YouTube check runs 4 times a second, on YouTube only.
+
+## v1.0.1: Safari zip import, smoother YouTube ad skipping
+
+- **Safari import:** Safari's export (File → Export → Browsing Data) is a .zip. `import::file_text` reads `Bookmarks.html` from inside it with macOS's `/usr/bin/unzip -p` (no new crate, no files written). Picking "Safari" when macOS blocks its plist now opens the file picker for that zip. Tested with `cargo test` (a zip built in the test) and live: the picker, then "Imported 2 bookmarks".
+- **YouTube ads:** `youtube.js` covers the player with the video's thumbnail and a "Skipping ad" label while `.ad-showing` is set, mutes and skips the ad, and lifts the cover once the real video is playing. A MutationObserver on the player's class reacts at once; a 100 ms interval is the backup. I also tried removing the ad list from YouTube's video data; YouTube then stalled every video on a spinner, so I removed that approach.
+- **Couldn't test:** YouTube doesn't serve an ad every time, so in the final run no ad came; all three test videos started within about 2 seconds.
+- **Memory:** one small script on YouTube pages only; no new dependency.

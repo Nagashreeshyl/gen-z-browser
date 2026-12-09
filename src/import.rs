@@ -4,8 +4,8 @@
 //!   JSON file named `Bookmarks` in each profile folder.
 //! - Firefox keeps them in an SQLite database, read with macOS's own `sqlite3` tool.
 //! - Safari keeps them in `~/Library/Safari/Bookmarks.plist`, which macOS only lets apps
-//!   with Full Disk Access read. Without it, Safari's File → Export → Bookmarks makes an
-//!   .html file that works with "From a bookmarks file".
+//!   with Full Disk Access read. Without it, Safari's File → Export → Browsing Data makes
+//!   a .zip holding `Bookmarks.html`, which "From a bookmarks file" reads straight from the zip.
 //! - Every browser can export that same .html format, so it's the catch-all.
 
 use std::path::{Path, PathBuf};
@@ -99,10 +99,7 @@ pub fn read(source: &Source) -> Result<Vec<Entry>, String> {
             }
             all
         }
-        Source::Html(path) => {
-            let text = std::fs::read_to_string(path).map_err(|e| denied(&e))?;
-            html(&text)
-        }
+        Source::Html(path) => html(&file_text(path)?),
         Source::Safari(path) => safari(path)?,
     };
     // Only web pages: no javascript: bookmarklets or browser-internal pages.
@@ -189,13 +186,41 @@ fn firefox(path: &Path) -> Result<Vec<Entry>, String> {
         .collect())
 }
 
+/// An exported bookmarks file's text. Safari exports a .zip; the bookmarks are the
+/// `Bookmarks.html` inside it, read with macOS's own `unzip` tool (no new crate).
+fn file_text(path: &Path) -> Result<String, String> {
+    let is_zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return std::fs::read_to_string(path).map_err(|e| denied(&e));
+    }
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new("/usr/bin/unzip")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let unreadable = || "Couldn't open that zip file.".to_string();
+    // -Z1 lists the names inside, one per line.
+    let names = run(&["-Z1".as_ref(), path.as_os_str()]).ok_or_else(unreadable)?;
+    let names: Vec<&str> = names.lines().filter(|n| !n.starts_with("__MACOSX")).collect();
+    let pick = names
+        .iter()
+        .find(|n| n.to_lowercase().ends_with("bookmarks.html"))
+        .or_else(|| names.iter().find(|n| n.to_lowercase().ends_with(".html")))
+        .ok_or("That zip has no bookmarks in it. Export from Safari with File → Export → Browsing Data.")?;
+    // -p prints the one file's contents instead of writing it to disk.
+    run(&["-p".as_ref(), path.as_os_str(), pick.as_ref()]).ok_or_else(unreadable)
+}
+
 /// Safari's plist, read with Foundation's own property-list reader.
 fn safari(path: &Path) -> Result<Vec<Entry>, String> {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
     let blocked =
-        "Safari keeps its bookmarks private. In Safari choose File → Export → Bookmarks, then pick that file with “From a bookmarks file”.";
+        "Safari keeps its bookmarks private. In Safari choose File → Export → Browsing Data, then pick the .zip it makes.";
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     // NSDictionary reads binary and XML property lists alike.
     // unsafe: the binding can't check the file's value types; we only read them through
@@ -263,5 +288,19 @@ mod tests {
                 Entry { url: "https://b.com".into(), title: "b".into() },
             ]
         );
+    }
+
+    #[test]
+    fn reads_bookmarks_inside_a_safari_zip() {
+        let dir = std::env::temp_dir().join(format!("genz-zip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Bookmarks.html"), r#"<DT><A HREF="https://example.com/">Example</A>"#).unwrap();
+        std::fs::write(dir.join("History.json"), "{}").unwrap();
+        let zip = dir.join("Safari Export.zip");
+        let made = Command::new("/usr/bin/zip").current_dir(&dir).args(["-q", "Safari Export.zip", "Bookmarks.html", "History.json"]).status();
+        assert!(made.unwrap().success());
+        let entries = read(&Source::Html(zip)).unwrap();
+        assert_eq!(entries, vec![Entry { url: "https://example.com/".into(), title: "Example".into() }]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

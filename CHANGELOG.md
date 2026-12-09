@@ -2,6 +2,12 @@
 
 Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases), each with its own `Gen-Z.dmg`.
 
+## v1.0.1 (9 December 2026)
+
+- Safari bookmarks import: Safari's export (File → Export → Browsing Data) is a .zip, and Gen Z now reads the bookmarks straight from it.
+- Choosing Safari in the import list opens the file picker for that export when macOS keeps Safari's own file private.
+- YouTube ads: the moment an ad starts, the player is covered with your video's thumbnail and "Skipping ad" while the ad is skipped, so the ad no longer flashes and the black loading screen is hidden.
+
 ## v1.0.0 (9 December 2026)
 
 The first release.

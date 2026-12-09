@@ -276,7 +276,7 @@ const sections = {
     ];
     const imports = el("div", { className: "controls" });
     state.browsers.forEach((name, index) => imports.append(button(name, { do: "import", index })));
-    imports.append(button("From a file (.html)…", { do: "import" }));
+    imports.append(button("From a file (.html or .zip)…", { do: "import" }));
     out.push(imports, el("p", { className: "status", textContent: state.message || "" }));
     out.push(el("h2", { textContent: `Saved (${state.bookmarks.length})` }));
     if (!state.bookmarks.length) out.push(el("p", { className: "empty", textContent: "No bookmarks yet." }));

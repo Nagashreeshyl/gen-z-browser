@@ -223,7 +223,7 @@ steps.forEach((s, i) => {
       list.append(b);
     };
     data.browsers.forEach((name, n) => add(name, { do: "import", index: n }));
-    add("From a bookmarks file (.html)", { do: "import" });
+    add("From a bookmarks file (.html or Safari .zip)", { do: "import" });
     const how = document.createElement("p");
     how.className = "hint";
     how.textContent = "↑ and ↓ to choose, Return to import, → to skip.";
