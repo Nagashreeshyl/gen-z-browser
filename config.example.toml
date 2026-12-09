@@ -1,9 +1,12 @@
 # Copy to ~/.config/genz/config.toml. Every key is optional.
-home_url = "https://duckduckgo.com"
 
 # Search engine for plain text in the command bar: "duckduckgo", "google",
 # or a custom URL with {q} where the search text goes.
 search = "duckduckgo"
+
+# Zoom for sites you haven't zoomed yet (1.0 = 100%, 0.9 = 90%).
+# Cmd+= / Cmd+- / Cmd+0 change and remember the zoom per site.
+default_zoom = 1.0
 
 # Slash commands: type "/name text" in the command bar. {q} is replaced by the text.
 # Built in: ch (ChatGPT), cl (Claude), g (Google), d (DuckDuckGo), yt (YouTube), gh (GitHub).

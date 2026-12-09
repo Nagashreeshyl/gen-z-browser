@@ -137,3 +137,47 @@
 
 **Noticed for later**
 - Over a white page the HUD blur turns light grey, and the white switcher text loses contrast. Milestone 11 (theme) should darken the bar's tint.
+
+## Redesign and fixes (requested by the owner, between milestones 4 and 5)
+
+Milestone 5 was paused: its started work is saved in `git stash` ("Milestone 5 in progress").
+
+**Built**
+- **Zoom**: `Cmd+=` / `Cmd+-` / `Cmd+0`, remembered per website in `~/.config/genz/zoom.toml` (`src/zoom.rs`). It uses Safari's zoom steps, and the new `default_zoom` setting covers sites you haven't zoomed.
+- **Site compatibility**: tabs now send Safari's user agent, using the version of the Safari installed on this Mac, so sites serve what Safari gets. A bare WKWebView looks like an embedded browser, which some sites (such as Google sign-in) refuse.
+- **Switching apps**: the Dock and menu bar now auto-hide instead of being hidden: they slide in at the screen edge.
+- **Home page** (`src/home.rs`, `src/home.html`): pure black with nothing but your video.
+  - It shows at launch and behind the command bar on every `Cmd+T`.
+  - `Cmd+V` on the home page sets the video from a YouTube link, a video file, or a wallpaper page such as moewalls.com. The browser downloads that page and finds its video.
+  - The choice is saved in `~/.config/genz/home-video`.
+  - Its web view exists only while it's on screen.
+  - With Reduce Motion on, the video shows a still frame.
+- **Glass command bar and switcher**: dark system blur with a black wash (readable over white pages), hairline border, soft shadow, continuous-curve corners, and an SF Symbols icon per mode.
+  - Switcher rows show the tab number, title and site, with a rounded highlight on the selected row.
+- `PRODUCT.md` records the product brief for the design skills.
+
+**Tested**
+- `cargo test`: 25 tests. New ones cover YouTube/file/page link types, the moewalls-style video finder, relative URLs, safe embedding of the video in HTML, zoom steps and per-site lookup.
+- `cargo clippy --all-targets`: no warnings. Hallmark `sloplint`: 0 FAIL, 4 waivers on record (pure black and glass, both pinned by the owner).
+- Live:
+  - The empty home page.
+  - Pasting the moewalls Spider-Man link found and played its WebM, and it survived a restart.
+  - Glass bar over the video.
+  - GitHub zoomed out twice, saved as `github.com = 0.8`.
+  - The switcher over GitHub's white page stayed readable.
+  - The error pill for a non-link.
+  - The Dock appeared over the browser with a real pointer.
+
+**Not tested by me**
+- A YouTube link as the home video: my test keystrokes went to another app because the owner was typing.
+- `Esc` from `Cmd+T` back to the open tab.
+- Synthetic pointer moves can't trigger the Dock or menu bar, so I couldn't test those automatically.
+
+**Changes from SPEC.md**
+- The spec says "no new-tab page". The owner asked for a home page with a video, so `Cmd+T` shows it behind the command bar.
+- `home_url` is removed; the home page replaces it.
+- Memory readings use `libc::proc_pid_rusage` instead of the `libproc` crate: it's the same system call, with no new dependency (milestone 5, stashed).
+
+**Memory cost**
+- No new crates.
+- The home page is one extra WebKit page and video decoder, but only while it's on screen. A YouTube background costs the most, because it loads YouTube's player.

@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home</title>
+<meta name="description" content="Gen Z Browser's home page: a looping video you choose by pasting its link.">
+<style>
+/* Hallmark · custom (pinned by owner: Apple glass, black, white and grey) · shape: app screen · posture: restrained · surface: absolute (home wallpaper on true black) · signature: the owner's own looping video, full-bleed, nothing else */
+/* critique: one idea only (the video); glass is used solely where it sits over moving footage, never over black; copy is limited to the empty state and one status line */
+/* Hallmark · waive 7b · owner pinned pure black · black letterboxes the video with no visible seam at the frame edge */
+/* Hallmark · waive 29 · owner pinned Apple glass · the status pill floats over moving video, where the blur keeps the words readable */
+:root {
+  --ink: #000000;
+  --paper: #f5f5f7;
+  --mute: #a1a1a6;
+  --glass: rgb(28 28 30 / 0.62);
+  --hairline: rgb(255 255 255 / 0.14);
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+  overflow-y: clip;
+  cursor: default;
+  user-select: none;
+}
+
+::selection { background: var(--paper); color: var(--ink); }
+
+/* The wallpaper. Fixed and clipped so oversized YouTube frames never scroll. */
+.stage {
+  position: fixed;
+  inset: 0;
+  overflow: clip;
+  background: var(--ink);
+}
+
+.stage video,
+.stage img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out);
+}
+
+.stage .is-ready { opacity: 1; }
+
+/* YouTube's player is 16:9; scale it past the screen on the short side so it covers. */
+.stage iframe {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, 177.78vh);
+  height: max(100%, 56.25vw);
+  transform: translate(-50%, -50%);
+  border: 0;
+  pointer-events: none;
+}
+
+/* Empty state: plain type on black. */
+.empty {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+/* `display: grid` above would otherwise beat the hidden attribute. */
+.empty[hidden] { display: none; }
+
+.empty-copy {
+  max-width: 26rem;
+  text-align: center;
+}
+
+.empty-copy svg {
+  display: block;
+  margin: 0 auto 20px;
+  width: 44px;
+  height: 44px;
+  color: var(--mute);
+}
+
+.empty-copy h1 {
+  margin: 0 0 8px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.empty-copy p {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--mute);
+  text-wrap: pretty;
+}
+
+kbd {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  padding: 2px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  color: var(--paper);
+}
+
+/* Status: a glass pill over the footage, bottom centre. */
+.status {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  margin: 0;
+  padding: 8px 16px;
+  max-width: min(32rem, calc(100% - 64px));
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--paper);
+  background: var(--glass);
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  backdrop-filter: blur(30px) saturate(1.6);
+  transform: translateX(-50%);
+}
+
+/* Shown only while it has something to say. */
+.status:empty { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .stage video, .stage img { transition: none; }
+}
+</style>
+</head>
+<body>
+<main class="stage" id="stage" aria-label="Home"></main>
+
+<section class="empty" id="empty">
+  <div class="empty-copy">
+    <svg viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="5" y="9" width="34" height="26" rx="7"></rect>
+      <path d="M19 17.5v9l7.5-4.5z"></path>
+    </svg>
+    <h1>Paste a video link</h1>
+    <p>A YouTube video, a video file or a wallpaper page becomes your home. Copy the link, then press <kbd>⌘V</kbd> here.</p>
+  </div>
+</section>
+
+<p class="status" id="status" role="status" aria-live="polite"></p>
+
+<script>
+const VIDEO = __GENZ_VIDEO__;
+const stage = document.getElementById("stage");
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let statusTimer = 0;
+
+// Called by the app (and below) to show a short message over the video.
+window.genzStatus = (text, stay) => {
+  const el = document.getElementById("status");
+  clearTimeout(statusTimer);
+  el.textContent = text;
+  if (text && !stay) statusTimer = setTimeout(() => { el.textContent = ""; }, 2600);
+};
+
+function play(video) {
+  document.getElementById("empty").hidden = true;
+  if (video.kind === "youtube") {
+    if (reduce) {
+      // Reduce Motion: a still frame instead of a moving video.
+      const img = new Image();
+      img.alt = "";
+      img.onload = () => img.classList.add("is-ready");
+      img.onerror = () => { img.onerror = null; img.src = `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`; };
+      img.src = `https://i.ytimg.com/vi/${video.id}/maxresdefault.jpg`;
+      stage.append(img);
+      return;
+    }
+    const id = encodeURIComponent(video.id);
+    const frame = document.createElement("iframe");
+    frame.title = "Home video";
+    frame.allow = "autoplay; encrypted-media";
+    frame.tabIndex = -1;
+    frame.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=1&loop=1&playlist=${id}&controls=0&disablekb=1&modestbranding=1&playsinline=1&rel=0&iv_load_policy=3`;
+    stage.append(frame);
+    return;
+  }
+  const el = document.createElement("video");
+  el.muted = true;
+  el.loop = true;
+  el.playsInline = true;
+  el.autoplay = !reduce;
+  el.preload = "auto";
+  el.src = video.src;
+  el.addEventListener(reduce ? "loadeddata" : "playing", () => el.classList.add("is-ready"), { once: true });
+  el.addEventListener("error", () => window.genzStatus("That video can't play here. Paste another link.", true));
+  stage.append(el);
+}
+
+if (VIDEO) play(VIDEO);
+</script>
+</body>
+</html>

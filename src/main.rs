@@ -8,8 +8,10 @@
 
 mod browser;
 mod config;
+mod home;
 mod input;
 mod tabs;
+mod zoom;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -85,10 +87,10 @@ fn main() {
 
     #[allow(deprecated)] // the replacement, `activate`, won't take focus from the terminal that launched us
     app.activateIgnoringOtherApps(true);
-    // Hide the Dock and menu bar while the browser is in front, so only the page is on
-    // screen. They come back when you switch to another app.
+    // While the browser is in front the Dock and menu bar are tucked away, but they slide
+    // in when the pointer touches the bottom or top edge, so other apps stay one move away.
     app.setPresentationOptions(
-        NSApplicationPresentationOptions::HideDock | NSApplicationPresentationOptions::HideMenuBar,
+        NSApplicationPresentationOptions::AutoHideDock | NSApplicationPresentationOptions::AutoHideMenuBar,
     );
     // Starts the macOS event loop. It never returns: Cmd+Q ends the process.
     app.run();
@@ -152,6 +154,9 @@ fn main_menu(mtm: MainThreadMarker, browser: &browser::Browser) -> Retained<NSMe
             ("Reload", sel!(reloadPage:), "r"),
             ("Find in Page", sel!(findInPage:), "f"),
             ("Switch Tab", sel!(switchTab:), "e"),
+            ("Zoom In", sel!(zoomIn:), "="),
+            ("Zoom Out", sel!(zoomOut:), "-"),
+            ("Actual Size", sel!(zoomReset:), "0"),
             ("Tab 1", sel!(selectTab:), "1"),
             ("Tab 2", sel!(selectTab:), "2"),
             ("Tab 3", sel!(selectTab:), "3"),

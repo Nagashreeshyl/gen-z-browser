@@ -6,14 +6,15 @@ use std::path::PathBuf;
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Page opened at launch.
-    pub home_url: String,
     /// Search engine for plain text typed into the command bar:
     /// "duckduckgo", "google", or a custom URL with `{q}` where the search text goes.
     pub search: String,
     /// Extra or changed slash commands from the `[slash]` table: name → URL template
     /// with `{q}`. An empty template removes a built-in one. Use `slash_commands()`.
     slash: BTreeMap<String, String>,
+    /// Zoom for sites you haven't zoomed yet (1.0 = 100%). Cmd+= / Cmd+- remember a
+    /// zoom per site on top of this.
+    pub default_zoom: f64,
 }
 
 /// Built-in slash commands. `{q}` is replaced by the URL-encoded text after the name.
@@ -45,9 +46,9 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            home_url: "https://duckduckgo.com".into(),
             search: "duckduckgo".into(),
             slash: BTreeMap::new(),
+            default_zoom: 1.0,
         }
     }
 }
@@ -79,12 +80,12 @@ mod tests {
 
     #[test]
     fn empty_file_uses_defaults() {
-        assert_eq!(parse("").unwrap().home_url, "https://duckduckgo.com");
+        assert_eq!(parse("").unwrap().search, "duckduckgo");
     }
 
     #[test]
-    fn home_url_is_read() {
-        assert_eq!(parse("home_url = \"https://github.com\"").unwrap().home_url, "https://github.com");
+    fn search_is_read() {
+        assert_eq!(parse("search = \"google\"").unwrap().search, "google");
     }
 
     #[test]
@@ -102,6 +103,6 @@ mod tests {
 
     #[test]
     fn bad_toml_is_an_error() {
-        assert!(parse("home_url = ").is_err());
+        assert!(parse("search = ").is_err());
     }
 }
