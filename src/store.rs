@@ -154,19 +154,33 @@ impl History {
 
 /// The open tabs, saved so they come back after quitting. Private tabs are never saved.
 /// The first line is the number of the tab that was on screen.
-pub fn save_session(tabs: &[Entry], current: usize) {
-    let path = dir().join("session.tsv");
+/// Each space's tabs are saved in their own file. The first space keeps the original
+/// `session.tsv`, so tabs saved before spaces existed open in it.
+fn session_file(space: usize) -> PathBuf {
+    dir().join(if space == 0 { "session.tsv".to_string() } else { format!("session-{space}.tsv") })
+}
+
+pub fn save_session(space: usize, tabs: &[Entry], current: usize) {
     let text = format!("{current}\n{}", tabs.iter().map(line).collect::<String>());
-    let result = std::fs::create_dir_all(dir()).and_then(|()| std::fs::write(&path, text));
+    let result = std::fs::create_dir_all(dir()).and_then(|()| std::fs::write(session_file(space), text));
     if let Err(e) = result {
         eprintln!("genz: couldn't save the session: {e}");
     }
 }
 
-pub fn load_session() -> (Vec<Entry>, usize) {
-    let text = std::fs::read_to_string(dir().join("session.tsv")).unwrap_or_default();
+pub fn load_session(space: usize) -> (Vec<Entry>, usize) {
+    let text = std::fs::read_to_string(session_file(space)).unwrap_or_default();
     let (first, rest) = text.split_once('\n').unwrap_or(("0", ""));
     (parse(rest), first.trim().parse().unwrap_or(0))
+}
+
+/// The space that was in front when Gen Z last quit.
+pub fn load_space() -> usize {
+    std::fs::read_to_string(dir().join("space")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+pub fn save_space(space: usize) {
+    let _ = std::fs::write(dir().join("space"), space.to_string());
 }
 
 /// Where a download goes: `name` in `folder`, or "name 2.ext", "name 3.ext"… if taken.

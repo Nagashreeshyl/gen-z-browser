@@ -27,7 +27,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSArray, NSBundle, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSNotification,
     NSObject, NSObjectProtocol, NSOperationQueue, NSProgressReporting, NSRect, NSSize, NSPoint,
-    NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
+    NSString, NSURL, NSURLRequest, NSUUID, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
 };
 use objc2_local_authentication::{LAContext, LAPolicy};
 use objc2_quartz_core::kCACornerCurveContinuous;
@@ -75,6 +75,8 @@ enum Mode {
     SavePassword,
     /// Split screen's empty side: pick an open tab, or type an address, to show there.
     SplitPick,
+    /// ⌘⇧S: pick a space.
+    Spaces,
 }
 
 /// What choosing a list row does.
@@ -94,6 +96,8 @@ enum Pick {
     Login(passwords::Login),
     /// Save the offered password (true) or not.
     SavePassword(bool),
+    /// An index into `SPACES`.
+    Space(usize),
 }
 
 /// One row of the bar's list: a short lead (tab number), a title, a right-hand note.
@@ -129,6 +133,25 @@ const READER_JS: &str = include_str!("reader.js");
 const FILL_JS: &str = include_str!("fill.js");
 const CAPTURE_JS: &str = include_str!("capture.js");
 const PIP_JS: &str = include_str!("pip.js");
+
+/// The spaces, in Ctrl+1, Ctrl+2, Ctrl+3 order. Each has its own tabs and its own
+/// cookies and logins, so you can be signed in to two accounts of one site at once.
+/// The second value names the space's cookie store on disk; the first space uses the
+/// default store, so the logins you had before spaces existed stay in it.
+const SPACES: [(&str, &str); 3] = [
+    ("Personal", ""),
+    ("Work", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A01"),
+    ("Dev", "6B1F0C2E-5D7A-4E33-9A51-2C0E8F4B7A02"),
+];
+
+/// A space that isn't in front. Its tabs have no web views, so they use no memory;
+/// the tab you were on reloads when you come back, the others when you open them.
+#[derive(Default)]
+struct Away {
+    tabs: Vec<Tab>,
+    mru: Mru,
+    current: Option<TabId>,
+}
 
 /// A tab. Its web view exists only while the tab is loaded: tabs restored from the last
 /// session have just an address and title until you open them, so they cost no memory.
@@ -216,8 +239,16 @@ pub struct Ivars {
     recording: RefCell<Option<String>>,
     /// Fetches wallpaper pages to find their video. Its callbacks run on the main thread.
     session: Retained<NSURLSession>,
-    /// One configuration shared by all normal tabs, so they share cookies and logins.
+    /// The base configuration: it holds the scripts, ad blocking and message handlers
+    /// every normal tab gets. Tabs themselves use their space's copy of it.
     web_config: Retained<WKWebViewConfiguration>,
+    /// Which space is in front: an index into `SPACES`.
+    space: Cell<usize>,
+    /// Each space's tabs while it isn't in front (the one in front has an empty entry;
+    /// its tabs are in `tabs`, `mru` and `current`).
+    away: RefCell<Vec<Away>>,
+    /// Each space's configuration: a copy of `web_config` with the space's cookie store.
+    space_configs: Vec<Retained<WKWebViewConfiguration>>,
 }
 
 /// One list row: a rounded highlight with a lead, title and right-hand note.
@@ -345,6 +376,26 @@ define_class!(
                 self.hide_bar();
                 self.show(id);
             }
+        }
+
+        #[unsafe(method(spacePersonal:))]
+        fn space_personal_action(&self, _sender: Option<&AnyObject>) {
+            self.switch_space(0);
+        }
+
+        #[unsafe(method(spaceWork:))]
+        fn space_work_action(&self, _sender: Option<&AnyObject>) {
+            self.switch_space(1);
+        }
+
+        #[unsafe(method(spaceDev:))]
+        fn space_dev_action(&self, _sender: Option<&AnyObject>) {
+            self.switch_space(2);
+        }
+
+        #[unsafe(method(showSpaces:))]
+        fn show_spaces_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Spaces);
         }
 
         #[unsafe(method(closeTab:))]
@@ -491,7 +542,7 @@ define_class!(
                 let ours = url.as_ref().and_then(|u| u.host()).is_some_and(|h| h.to_string() == PANEL_HOST);
                 if !ours && let Some(url) = url.and_then(|u| u.absoluteString()) {
                     self.close_panel();
-                    let config = self.ivars().web_config.clone();
+                    let config = self.config();
                     load(&self.add_tab(&config, false), &url.to_string());
                 }
                 decide.call((if ours { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
@@ -509,7 +560,7 @@ define_class!(
             let policy = if download {
                 WKNavigationActionPolicy::Download
             } else if let (true, Some(url)) = (cmd_click, url) {
-                let config = self.ivars().web_config.clone();
+                let config = self.config();
                 let view = self.add_tab(&config, false);
                 load(&view, &url);
                 WKNavigationActionPolicy::Cancel
@@ -703,6 +754,7 @@ impl Browser {
 
         let saved_video = std::fs::read_to_string(home::saved_path()).ok().map(|s| s.trim().to_string());
 
+        let base = make_config(mtm, false);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             window: window.retain(),
             root,
@@ -739,7 +791,10 @@ impl Browser {
             recording: RefCell::new(None),
             zooms: RefCell::new(Zooms::load(cfg.default_zoom)),
             session,
-            web_config: make_config(mtm, false),
+            space_configs: SPACES.iter().map(|(_, id)| space_config(&base, id)).collect(),
+            web_config: base,
+            space: Cell::new(0),
+            away: RefCell::new(SPACES.iter().map(|_| Away::default()).collect()),
         });
         // unsafe: calling NSObject's `init` on our freshly allocated object, as every
         // Objective-C object must be initialized once before use.
@@ -976,7 +1031,7 @@ impl Browser {
             let Some(tab) = tabs.iter().find(|t| t.id == *shown) else { continue };
             let existing = tab.view.borrow().clone();
             let view = existing.unwrap_or_else(|| {
-                let config = if tab.private { make_config(self.mtm(), true) } else { iv.web_config.clone() };
+                let config = if tab.private { make_config(self.mtm(), true) } else { self.config() };
                 let view = self.make_web_view(&config);
                 load(&view, &tab.url.borrow());
                 *tab.view.borrow_mut() = Some(view.clone());
@@ -1221,6 +1276,8 @@ impl Browser {
         }
     }
 
+    /// Saves the space in front: its tabs and which one is on screen. The other spaces
+    /// can't change while they're away, so their files are already up to date.
     fn save_session(&self) {
         let iv = self.ivars();
         let tabs = iv.tabs.borrow();
@@ -1228,24 +1285,112 @@ impl Browser {
         let current = saved.iter().position(|t| Some(t.id) == iv.current.get()).unwrap_or(0);
         let entries: Vec<Entry> =
             saved.iter().map(|t| Entry { url: t.url.borrow().clone(), title: t.title.borrow().clone() }).collect();
-        store::save_session(&entries, current);
+        store::save_session(iv.space.get(), &entries, current);
     }
 
-    /// Brings back the last session's tabs, unloaded: each loads when you open it.
+    /// Brings back every space's tabs, unloaded: each loads when you open it.
     fn restore_session(&self) {
         let iv = self.ivars();
-        let (entries, current) = store::load_session();
-        let ids: Vec<TabId> = entries.into_iter().map(|e| self.push_tab(None, e, false)).collect();
-        // MRU order: the others, then the tab that was on screen last.
-        for (i, id) in ids.iter().enumerate() {
-            if i != current {
-                iv.mru.borrow_mut().touch(*id);
+        for space in 0..SPACES.len() {
+            let (entries, current) = store::load_session(space);
+            let ids: Vec<TabId> = entries.into_iter().map(|e| self.push_tab(None, e, false)).collect();
+            // MRU order: the others, then the tab that was on screen last.
+            for (i, id) in ids.iter().enumerate() {
+                if i != current {
+                    iv.mru.borrow_mut().touch(*id);
+                }
+            }
+            if let Some(&id) = ids.get(current).or(ids.last()) {
+                iv.mru.borrow_mut().touch(id);
+                iv.current.set(Some(id));
+            }
+            iv.away.borrow_mut()[space] = self.take_space();
+        }
+        let space = store::load_space().min(SPACES.len() - 1);
+        iv.space.set(space);
+        let back = std::mem::take(&mut iv.away.borrow_mut()[space]);
+        self.put_space(back);
+    }
+
+    // ---------- spaces ----------
+
+    /// The configuration for a new normal tab in the space in front.
+    fn config(&self) -> Retained<WKWebViewConfiguration> {
+        let iv = self.ivars();
+        iv.space_configs[iv.space.get()].clone()
+    }
+
+    /// Takes the front space's tabs out, leaving it empty.
+    fn take_space(&self) -> Away {
+        let iv = self.ivars();
+        Away { tabs: iv.tabs.take(), mru: iv.mru.take(), current: iv.current.take() }
+    }
+
+    fn put_space(&self, away: Away) {
+        let iv = self.ivars();
+        *iv.tabs.borrow_mut() = away.tabs;
+        *iv.mru.borrow_mut() = away.mru;
+        iv.current.set(away.current);
+    }
+
+    /// Ctrl+1/2/3 or the space picker: leave the space in front and bring up `to`.
+    /// Every web page in the space you leave is closed (its memory goes back to macOS);
+    /// only its address and title are kept.
+    fn switch_space(&self, to: usize) {
+        let iv = self.ivars();
+        let from = iv.space.get();
+        self.hide_bar();
+        self.close_panel();
+        if to == from || to >= SPACES.len() {
+            self.toast(&format!("You're in {}", SPACES[from].0));
+            return;
+        }
+        iv.split.set(None);
+        iv.lock_screen.setHidden(true);
+        for tab in iv.tabs.borrow().iter() {
+            if let Some(view) = tab.view.take() {
+                view.removeFromSuperview(); // the last reference: the page closes
+            }
+            if tab.private {
+                tab.locked.set(true);
             }
         }
-        if let Some(&id) = ids.get(current).or(ids.last()) {
-            iv.mru.borrow_mut().touch(id);
-            iv.current.set(Some(id));
+        self.save_session();
+        let leaving = self.take_space();
+        let arriving = std::mem::take(&mut iv.away.borrow_mut()[to]);
+        iv.away.borrow_mut()[from] = leaving;
+        iv.space.set(to);
+        store::save_space(to);
+        self.put_space(arriving);
+        match iv.current.get() {
+            Some(id) => self.show(id),
+            None => self.show_home(),
         }
+        self.toast(SPACES[to].0);
+    }
+
+    /// The space picker's rows: each space, with how many tabs it has.
+    fn space_list(&self, query: &str) -> Vec<Item> {
+        let iv = self.ivars();
+        let away = iv.away.borrow();
+        let query = query.trim().to_lowercase();
+        SPACES
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name.to_lowercase().contains(&query))
+            .map(|(i, (name, _))| {
+                let count = if i == iv.space.get() { iv.tabs.borrow().len() } else { away[i].tabs.len() };
+                Item {
+                    lead: (i + 1).to_string(),
+                    title: if i == iv.space.get() { format!("{name} (open now)") } else { name.to_string() },
+                    trail: match count {
+                        1 => "1 tab".into(),
+                        n => format!("{n} tabs"),
+                    },
+                    pick: Some(Pick::Space(i)),
+                }
+            })
+            .collect()
     }
 
     // ---------- private tabs ----------
@@ -1694,18 +1839,19 @@ impl Browser {
                 Ok("History cleared.".into())
             }
             "clearData" => {
-                // WKWebsiteDataStore holds every site's cookies, storage and cache.
+                // Each space's WKWebsiteDataStore holds its sites' cookies, storage and cache.
                 // unsafe: plain calls with valid arguments; the empty block runs when done.
                 unsafe {
-                    let store = WKWebsiteDataStore::defaultDataStore(self.mtm());
                     let types = WKWebsiteDataStore::allWebsiteDataTypes(self.mtm());
-                    store.removeDataOfTypes_modifiedSince_completionHandler(
-                        &types,
-                        &objc2_foundation::NSDate::distantPast(),
-                        &RcBlock::new(|| {}),
-                    );
+                    for config in &iv.space_configs {
+                        config.websiteDataStore().removeDataOfTypes_modifiedSince_completionHandler(
+                            &types,
+                            &objc2_foundation::NSDate::distantPast(),
+                            &RcBlock::new(|| {}),
+                        );
+                    }
                 }
-                Ok("Website data cleared. Sites will ask you to sign in again.".into())
+                Ok("Website data cleared in every space. Sites will ask you to sign in again.".into())
             }
             _ => return String::new(),
         };
@@ -1929,6 +2075,7 @@ impl Browser {
             Mode::Accounts => (String::new(), "Sign in as", "person.crop.circle"),
             Mode::SavePassword => (String::new(), "Save this password in your Keychain?", "key"),
             Mode::SplitPick => (String::new(), "Open here: pick a tab or type an address", "rectangle.split.2x1"),
+            Mode::Spaces => (String::new(), "Go to space", "square.stack.3d.up"),
         };
         if matches!(mode, Mode::NewTab | Mode::NewPrivate) {
             self.show_home(); // a new tab starts from the home page
@@ -1999,7 +2146,8 @@ impl Browser {
         let query = iv.field.stringValue().to_string();
         let mode = iv.mode.get();
         let (items, empty) = match mode {
-            Mode::Switch => (self.tab_list(&query), "No tabs match"),
+            Mode::Switch => (self.tab_list(&query), "No tabs in this space"),
+            Mode::Spaces => (self.space_list(&query), "No space has that name"),
             Mode::Palette => (self.action_list(&query), "No action matches"),
             Mode::Bookmarks => {
                 let list = iv.bookmarks.borrow().list.clone();
@@ -2295,7 +2443,7 @@ impl Browser {
                 Some(Pick::Tab(id)) => Some(id),
                 _ => input::resolve(&text, &iv.search.borrow(), &iv.slash).map(|url| {
                     // A new tab, made without showing it; finish_split puts it on its side.
-                    let view = self.make_web_view(&iv.web_config);
+                    let view = self.make_web_view(&self.config());
                     load(&view, &url);
                     self.push_tab(Some(view), Entry { url, title: String::new() }, false)
                 }),
@@ -2327,6 +2475,7 @@ impl Browser {
                 iv.bar.setHidden(true);
                 self.show(id);
             }
+            Some(Pick::Space(i)) => self.switch_space(i),
             Some(Pick::Action(i)) => {
                 self.hide_bar();
                 self.run_action(i);
@@ -2349,6 +2498,13 @@ impl Browser {
                 self.hide_bar();
                 self.import_bookmarks(which);
             }
+            None if matches!(mode, Mode::NewTab | Mode::EditUrl) && text.trim_start().starts_with("/s ") => {
+                let name = text.trim_start()[3..].trim().to_lowercase();
+                match SPACES.iter().position(|(n, _)| n.to_lowercase().starts_with(&name)) {
+                    Some(i) if !name.is_empty() => self.switch_space(i),
+                    _ => self.toast("No space has that name: try Personal, Work or Dev"),
+                }
+            }
             None if matches!(mode, Mode::NewTab | Mode::NewPrivate | Mode::EditUrl) => {
                 let url = input::resolve(&text, &iv.search.borrow(), &iv.slash);
                 if let Some(url) = url {
@@ -2367,7 +2523,7 @@ impl Browser {
         let view = match (mode, self.page()) {
             (Mode::EditUrl, Some(view)) if !cmd => view,
             (Mode::NewPrivate, _) => self.add_tab(&make_config(self.mtm(), true), true),
-            _ => self.add_tab(&iv.web_config, false),
+            _ => self.add_tab(&self.config(), false),
         };
         load(&view, url);
         iv.window.makeFirstResponder(Some(&view));
@@ -2536,6 +2692,24 @@ fn make_config(mtm: objc2::MainThreadMarker, private: bool) -> Retained<WKWebVie
         }
         config
     }
+}
+
+/// A space's tab configuration: a copy of `base` with the space's own cookie store.
+/// `id` empty = the default store.
+fn space_config(base: &WKWebViewConfiguration, id: &str) -> Retained<WKWebViewConfiguration> {
+    let mtm = base.mtm();
+    // unsafe: `copy` returns a new, retained configuration. WebKit's copy keeps the same
+    // userContentController object, so scripts, content rules and message handlers added
+    // to the base (now or later) reach every space.
+    let config: Retained<WKWebViewConfiguration> = unsafe { msg_send![base, copy] };
+    // A store with its own ID needs macOS 14. On macOS 13 every space shares the
+    // default store: tabs stay separate, logins don't.
+    let available = WKWebsiteDataStore::class().class_method(sel!(dataStoreForIdentifier:)).is_some();
+    if let Some(uuid) = NSUUID::from_string(&NSString::from_str(id)).filter(|_| available) {
+        // unsafe: a class method with a valid, non-zero UUID (the only thing it requires).
+        unsafe { config.setWebsiteDataStore(&WKWebsiteDataStore::dataStoreForIdentifier(&uuid, mtm)) };
+    }
+    config
 }
 
 fn same(a: &WKDownload, b: &WKDownload) -> bool {
