@@ -2189,12 +2189,12 @@ impl Browser {
         store::delete_session(gone.num);
         // The space's cookie store on disk. removeDataStoreForIdentifier needs macOS 14,
         // like the stores themselves.
-        if let Some(uuid) = NSUUID::from_string(&NSString::from_str(&gone.store)) {
-            if WKWebsiteDataStore::class().class_method(sel!(removeDataStoreForIdentifier:completionHandler:)).is_some() {
-                // unsafe: a class method with a valid UUID and a block WebKit keeps until done.
-                unsafe {
-                    WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&uuid, &RcBlock::new(|_err: *mut NSError| {}), self.mtm());
-                }
+        if let Some(uuid) = NSUUID::from_string(&NSString::from_str(&gone.store))
+            && WKWebsiteDataStore::class().class_method(sel!(removeDataStoreForIdentifier:completionHandler:)).is_some()
+        {
+            // unsafe: a class method with a valid UUID and a block WebKit keeps until done.
+            unsafe {
+                WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&uuid, &RcBlock::new(|_err: *mut NSError| {}), self.mtm());
             }
         }
         self.toast(&format!("Deleted {name}"));

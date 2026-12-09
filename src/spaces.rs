@@ -76,7 +76,9 @@ pub fn save(all: &[Space]) -> Result<(), String> {
 /// first colour no other space has (or the next one round the palette).
 pub fn create(all: &[Space], name: &str, store_id: String) -> Space {
     let num = all.iter().map(|s| s.num).max().unwrap_or(0) + 1;
-    let color = PALETTE.iter().find(|c| !all.iter().any(|s| s.color == Some(**c))).copied().unwrap_or(PALETTE[num % PALETTE.len()]);
+    // Compared as saved (#rrggbb): colours read back from the file are rounded.
+    let taken = |c: &Rgb| all.iter().any(|s| s.color.map(hex) == Some(hex(*c)));
+    let color = PALETTE.iter().find(|c| !taken(c)).copied().unwrap_or(PALETTE[num % PALETTE.len()]);
     Space { num, name: name.trim().to_string(), store: store_id, color: Some(color) }
 }
 
