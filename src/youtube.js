@@ -4,6 +4,8 @@
 // this covers the player with your video's own thumbnail and "Skipping ad", mutes the
 // ad, runs it at 16×, jumps to its end and presses Skip. The cover stays until your
 // video is really playing, so there's no ad flash and no black loading screen.
+// YouTube still waits roughly the ad's length before starting the video; letting the
+// ad run and pressing Skip normally was tested and was slower (20 s for a 20 s ad).
 // Runs on YouTube only, in Gen Z's own script world.
 (() => {
   if (!/(^|\.)youtube\.com$/.test(location.hostname)) return;
@@ -31,7 +33,9 @@
       "background:#000 center/cover no-repeat;display:flex;align-items:flex-end;justify-content:center;";
     cover.style.backgroundImage = thumbnail();
     const label = document.createElement("div");
-    label.textContent = "Skipping ad";
+    // YouTube holds the video back for about the ad's length even after it's skipped
+    // (tested: about 11 s for a 15 s ad), so say so rather than look stuck.
+    label.textContent = "Ad skipped · YouTube starts your video in a few seconds";
     label.style.cssText =
       "margin-bottom:24px;padding:6px 14px;border-radius:999px;font:500 13px -apple-system,system-ui;" +
       "color:#f5f5f7;background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);";
