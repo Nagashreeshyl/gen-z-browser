@@ -8,6 +8,14 @@ search = "duckduckgo"
 # Cmd+= / Cmd+- / Cmd+0 change and remember the zoom per site.
 default_zoom = 1.0
 
+# Memory. Background tabs go to sleep after this many idle minutes (5 to 60).
+idle_minutes = 10
+# Warn when a background tab passes this many MB before its idle time runs out.
+memory_alert = true
+memory_alert_mb = 500
+# Never put these sites to sleep (subdomains match).
+never_suspend = ["localhost"]
+
 # Slash commands: type "/name text" in the command bar. {q} is replaced by the text.
 # Built in: ch (ChatGPT), cl (Claude), g (Google), d (DuckDuckGo), yt (YouTube), gh (GitHub).
 # Add your own, change a built-in, or remove one with an empty string.

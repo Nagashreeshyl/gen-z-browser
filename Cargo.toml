@@ -23,4 +23,8 @@ serde_json = "1.0.157"
 toml_edit = "0.25.21"
 security-framework = "3.7.0"
 security-framework-sys = "2.17"
+# Runs your shell on a pseudo-terminal for terminal tabs. Small; idle until you open one.
 portable-pty = "0.9.0"
+# C bindings to macOS system calls: proc_pid_rusage reads a process's memory.
+# Already compiled in through other crates: no new code.
+libc = "0.2"

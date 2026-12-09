@@ -66,6 +66,8 @@ pub const ACTIONS: &[Action] = &[
     a("import", "Import bookmarks", "importBookmarks:", "", "Saved", "Bring in bookmarks from Chrome, Safari, Firefox, Brave, Edge, Arc or an exported file."),
     a("history", "History", "showHistory:", "cmd+y", "Saved", "Search pages you visited."),
     a("downloads", "Downloads", "showDownloads:", "cmd+shift+j", "Saved", "Your downloads. Return opens one, Cmd+Return shows it in Finder."),
+    a("memory", "Memory", "showMemory:", "cmd+shift+m", "App", "Every tab and terminal in every space with its memory. Idle background tabs go to sleep on their own."),
+    a("sleep_tab", "Put tab to sleep", "sleepTab:", "", "App", "Close this page to free its memory. It reloads when you open it."),
     a("palette", "Command palette", "commandPalette:", "cmd+k", "App", "Every action by name, with its shortcut. The fastest way to find anything."),
     a("settings", "Settings", "openSettings:", "cmd+,", "App", "This guide, shortcuts, search, bookmarks, passwords and privacy."),
     a("tour", "Welcome tour", "showTour:", "", "App", "Replay the tour from your first launch."),

@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -47,6 +48,7 @@ use crate::store::{self, Bookmarks, Entry, History};
 use crate::tabs::{self, Mru, TabId};
 use crate::terminal::{self, Terminal};
 use crate::accounts;
+use crate::memory;
 use crate::passwords;
 use crate::zoom::{self, Zooms};
 
@@ -78,6 +80,8 @@ enum Mode {
     SplitPick,
     /// ⌘⇧S: pick a space.
     Spaces,
+    /// ⌘⇧M: every tab and terminal in every space, by memory.
+    Memory,
 }
 
 /// What choosing a list row does.
@@ -99,6 +103,8 @@ enum Pick {
     SavePassword(bool),
     /// An index into `SPACES`.
     Space(usize),
+    /// The memory popup's first row: put every background tab to sleep.
+    SleepAll,
 }
 
 /// One row of the bar's list: a short lead (tab number), a title, a right-hand note.
@@ -176,6 +182,10 @@ struct Tab {
     /// A terminal tab's shell, once started. It keeps running while the tab is off
     /// screen; closing the tab ends it.
     term: RefCell<Option<Terminal>>,
+    /// When you last looked at this tab: it goes to sleep after the idle time.
+    seen: Cell<Instant>,
+    /// The memory warning was dismissed at this many MB: quiet until it doubles.
+    warned_at: Cell<Option<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -264,6 +274,12 @@ pub struct Ivars {
     /// Terminal tabs' configuration. Only it has the `genzTerm` message handler, which
     /// types into a shell, so no web page can ever reach that handler.
     term_config: Retained<WKWebViewConfiguration>,
+    /// Background tabs go to sleep after this long.
+    idle_limit: Cell<Duration>,
+    /// Warn when a background tab passes this many MB (None = never).
+    alert_mb: Cell<Option<u64>>,
+    /// Sites never put to sleep.
+    never_sleep: Vec<String>,
 }
 
 /// One list row: a rounded highlight with a lead, title and right-hand note.
@@ -393,6 +409,19 @@ define_class!(
             }
         }
 
+        #[unsafe(method(showMemory:))]
+        fn show_memory_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Memory);
+        }
+
+        #[unsafe(method(sleepTab:))]
+        fn sleep_tab_action(&self, _sender: Option<&AnyObject>) {
+            if let Some(id) = self.ivars().current.get().filter(|_| !self.home_on_screen()) {
+                self.sleep_tab(id);
+                self.toast("Tab is asleep. It reloads when you open it");
+            }
+        }
+
         #[unsafe(method(newTerminal:))]
         fn new_terminal_action(&self, _sender: Option<&AnyObject>) {
             self.new_terminal();
@@ -509,6 +538,14 @@ define_class!(
             } else if mode != Mode::Find && command == sel!(moveUp:) {
                 self.move_selection(-1);
                 true
+            } else if mode == Mode::Memory && command == sel!(deleteToBeginningOfLine:) {
+                let iv = self.ivars();
+                let pick = iv.selected.get().and_then(|i| iv.items.borrow().get(i)?.pick.clone());
+                if let Some(Pick::Tab(id)) = pick {
+                    self.close_by_id(id);
+                    self.refresh_list(false);
+                }
+                true
             } else if mode == Mode::Bookmarks && command == sel!(deleteToBeginningOfLine:) {
                 self.delete_selected_bookmark();
                 true
@@ -572,7 +609,7 @@ define_class!(
                 let ours = url.as_ref().and_then(|u| u.host()).is_some_and(|h| h.to_string() == TERM_HOST);
                 if !ours && let Some(url) = url.and_then(|u| u.absoluteString()) {
                     let config = self.config();
-                    load(&self.add_tab(&config, false), &url.to_string());
+                    self.load_new(&self.add_tab(&config, false), &url.to_string());
                 }
                 decide.call((if ours { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
                 return;
@@ -586,7 +623,7 @@ define_class!(
                 if !ours && let Some(url) = url.and_then(|u| u.absoluteString()) {
                     self.close_panel();
                     let config = self.config();
-                    load(&self.add_tab(&config, false), &url.to_string());
+                    self.load_new(&self.add_tab(&config, false), &url.to_string());
                 }
                 decide.call((if ours { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
                 return;
@@ -605,7 +642,7 @@ define_class!(
             } else if let (true, Some(url)) = (cmd_click, url) {
                 let config = self.config();
                 let view = self.add_tab(&config, false);
-                load(&view, &url);
+                self.load_new(&view, &url);
                 WKNavigationActionPolicy::Cancel
             } else {
                 WKNavigationActionPolicy::Allow
@@ -624,9 +661,12 @@ define_class!(
         ) {
             // unsafe: plain property getters on valid objects.
             let showable = unsafe { response.canShowMIMEType() };
-            let attachment = unsafe { response.response() }
-                .downcast::<NSHTTPURLResponse>()
-                .ok()
+            // WebKit can hand over no response at all (seen while a page is closing), which
+            // the binding's getter would panic on, so ask for it as an optional object.
+            // unsafe: `response` is a plain getter returning an object or nil.
+            let raw: Option<Retained<objc2_foundation::NSURLResponse>> = unsafe { msg_send![response, response] };
+            let attachment = raw
+                .and_then(|r| r.downcast::<NSHTTPURLResponse>().ok())
                 .and_then(|r| r.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
                 .is_some_and(|v| v.to_string().trim_start().to_lowercase().starts_with("attachment"));
             let policy = if !showable || attachment {
@@ -841,6 +881,16 @@ impl Browser {
             web_config: base,
             space: Cell::new(0),
             away: RefCell::new(SPACES.iter().map(|_| Away::default()).collect()),
+            // GENZ_IDLE_SECONDS shortens the idle time, only so tests don't wait 5 minutes.
+            idle_limit: Cell::new(
+                std::env::var("GENZ_IDLE_SECONDS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or_else(|| memory::idle_limit(cfg.idle_minutes)),
+            ),
+            alert_mb: Cell::new(cfg.memory_alert.then_some(cfg.memory_alert_mb)),
+            never_sleep: cfg.never_suspend.clone(),
             term_config: {
                 // unsafe: a plain constructor and setter. Terminal pages keep nothing on disk.
                 unsafe {
@@ -877,6 +927,12 @@ impl Browser {
             );
         }
         this.restore_session();
+        // Once a minute: put idle background tabs to sleep and check for heavy ones.
+        // A timer that fires once a minute costs nothing measurable.
+        let target = this.retain();
+        let tick = RcBlock::new(move |_timer: NonNull<objc2_foundation::NSTimer>| target.memory_tick());
+        // unsafe: the run loop keeps the timer (and the block) alive for the app's life.
+        let _ = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(60.0, true, &tick) };
         // unsafe: a plain getter; the controller is shared by every normal tab.
         crate::adblock::start(unsafe { this.ivars().web_config.userContentController() });
         this.show_home(); // launch opens on the home page; the restored tabs wait behind it
@@ -1042,6 +1098,8 @@ impl Browser {
             private,
             locked: Cell::new(false),
             term: RefCell::new(None),
+            seen: Cell::new(Instant::now()),
+            warned_at: Cell::new(None),
         });
         id
     }
@@ -1064,6 +1122,9 @@ impl Browser {
         }
         self.drop_home();
         let old = iv.current.get();
+        for tab in iv.tabs.borrow().iter().filter(|t| Some(t.id) == old || t.id == id) {
+            tab.seen.set(Instant::now()); // idle time counts from when you leave a tab
+        }
         if let Some((left, right)) = iv.split.get()
             && id != left
             && id != right
@@ -1383,6 +1444,216 @@ impl Browser {
         self.put_space(back);
     }
 
+    // ---------- memory ----------
+
+    /// The tabs on screen right now (one, or two in split screen).
+    fn visible_ids(&self) -> Vec<TabId> {
+        let iv = self.ivars();
+        match (iv.split.get(), iv.current.get()) {
+            (Some((left, right)), _) => vec![left, right],
+            (None, Some(id)) => vec![id],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Once a minute: background tabs idle past the limit go to sleep (unless a video
+    /// is playing or a form has unsent text), and a heavy background tab gets a warning.
+    fn memory_tick(&self) {
+        let iv = self.ivars();
+        let visible = self.visible_ids();
+        let mut sleepy = Vec::new();
+        let mut warn = None;
+        for tab in iv.tabs.borrow().iter().filter(|t| !visible.contains(&t.id)) {
+            let idle = tab.seen.get().elapsed() >= iv.idle_limit.get();
+            let protected = memory::never_suspend(&tab.url.borrow(), &iv.never_sleep);
+            if let Some(term) = tab.term.borrow().as_ref() {
+                // A terminal running a program (a dev server, ssh) is never stopped.
+                if idle && term.at_prompt() {
+                    sleepy.push((tab.id, None));
+                }
+                continue;
+            }
+            let Some(view) = tab.view.borrow().clone() else { continue };
+            if idle && !protected {
+                sleepy.push((tab.id, Some(view)));
+                continue;
+            }
+            let mb = web_process(&view).and_then(memory::footprint).map(memory::megabytes).unwrap_or(0);
+            if let Some(limit) = iv.alert_mb.get()
+                && memory::alert_due(mb, limit, tab.warned_at.get())
+            {
+                tab.warned_at.set(Some(mb));
+                warn = Some((tab_text(tab).0, mb));
+            }
+        }
+        for (id, view) in sleepy {
+            let Some(view) = view else {
+                self.sleep_tab(id);
+                continue;
+            };
+            let this = self.retain();
+            self.run_js(&view, memory::BUSY_CHECK_JS, move |busy| {
+                let busy = busy.and_then(|b| b.downcast::<objc2_foundation::NSNumber>().ok()).is_some_and(|b| b.boolValue());
+                if !busy {
+                    this.sleep_tab(id);
+                }
+            });
+        }
+        if let Some((title, mb)) = warn {
+            self.toast(&format!("“{title}” is using {mb} MB. ⌘⇧M shows your tabs' memory"));
+        }
+    }
+
+    /// Puts a tab to sleep: its page closes and gives its memory back; its address and
+    /// title stay, and it reloads when you open it. A terminal's view closes; its shell
+    /// closes too if it's idle at the prompt, and reopens in the same folder.
+    fn sleep_tab(&self, id: TabId) {
+        let iv = self.ivars();
+        if visible_now(self, id) {
+            let previous = iv.mru.borrow().back(1).filter(|&p| p != id);
+            match previous {
+                Some(p) => self.show(p),
+                None => self.show_home(),
+            }
+        }
+        let find = |tab: &Tab| {
+            if let Some(view) = tab.view.take() {
+                remember(tab, &view);
+                view.removeFromSuperview();
+            }
+            let idle_shell = tab.term.borrow().as_ref().is_some_and(Terminal::at_prompt);
+            if idle_shell {
+                tab.term.take();
+            }
+        };
+        if let Some(tab) = iv.tabs.borrow().iter().find(|t| t.id == id) {
+            find(tab);
+        }
+        for away in iv.away.borrow().iter() {
+            if let Some(tab) = away.tabs.iter().find(|t| t.id == id) {
+                find(tab);
+            }
+        }
+    }
+
+    /// The memory popup's "sleep all": every awake tab not on screen. Returns how many.
+    fn sleep_background(&self) -> usize {
+        let visible = self.visible_ids();
+        let awake: Vec<TabId> = self
+            .ivars()
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|t| !visible.contains(&t.id) && t.view.borrow().is_some())
+            .map(|t| t.id)
+            .collect();
+        for &id in &awake {
+            self.sleep_tab(id);
+        }
+        awake.len()
+    }
+
+    /// Shows a tab from any space, switching space first if needed.
+    fn go_to_tab(&self, id: TabId) {
+        let iv = self.ivars();
+        if self.tab_index(id).is_none() {
+            let space = iv.away.borrow().iter().position(|a| a.tabs.iter().any(|t| t.id == id));
+            let Some(space) = space else { return };
+            self.switch_space(space);
+        }
+        self.hide_bar();
+        self.show(id);
+    }
+
+    /// Closes a tab from any space (the memory popup's ⌘⌫).
+    fn close_by_id(&self, id: TabId) {
+        let iv = self.ivars();
+        if iv.current.get() == Some(id) {
+            self.close_tab();
+            self.open_bar(Mode::Memory);
+            return;
+        }
+        if let Some(i) = self.tab_index(id) {
+            let tab = iv.tabs.borrow_mut().remove(i);
+            if let Some(view) = tab.view.take() {
+                view.removeFromSuperview();
+            }
+            iv.mru.borrow_mut().remove(id);
+            self.save_session();
+            return;
+        }
+        for away in iv.away.borrow_mut().iter_mut() {
+            away.tabs.retain(|t| t.id != id);
+            away.mru.remove(id);
+        }
+        // shortcut: an away space's session file is rewritten next time you're in it.
+    }
+
+    /// How much memory a tab uses right now: its web page's process, plus its shell
+    /// and everything running in it for a terminal.
+    fn tab_memory(&self, tab: &Tab) -> u64 {
+        let page = tab.view.borrow().as_ref().and_then(|v| web_process(v)).and_then(memory::footprint).unwrap_or(0);
+        let shell = tab.term.borrow().as_ref().and_then(|t| t.pid).map(|p| memory::tree_footprint(p as i32)).unwrap_or(0);
+        page + shell
+    }
+
+    /// Gen Z itself plus every page and terminal in every space.
+    fn total_memory(&self) -> u64 {
+        let iv = self.ivars();
+        let mut total = memory::own_footprint();
+        total += iv.tabs.borrow().iter().map(|t| self.tab_memory(t)).sum::<u64>();
+        total += iv.away.borrow().iter().flat_map(|a| a.tabs.iter()).map(|t| self.tab_memory(t)).sum::<u64>();
+        total
+    }
+
+    /// The memory popup's rows: "sleep all", then every tab in every space, heaviest first.
+    fn memory_list(&self, query: &str) -> Vec<Item> {
+        let iv = self.ivars();
+        let visible = self.visible_ids();
+        let mut rows: Vec<(u64, Item)> = Vec::new();
+        let mut add = |tab: &Tab, space: usize| {
+            let bytes = self.tab_memory(tab);
+            let (title, url) = tab_text(tab);
+            let words = format!("{title} {url} {}", SPACES[space].0).to_lowercase();
+            if !query.split_whitespace().all(|w| words.contains(&w.to_lowercase())) {
+                return;
+            }
+            let state = if visible.contains(&tab.id) && space == iv.space.get() {
+                "on screen".to_string()
+            } else if tab.view.borrow().is_none() && tab.term.borrow().is_none() {
+                "asleep".to_string()
+            } else {
+                format!("idle {}", memory::format_idle(tab.seen.get().elapsed()))
+            };
+            let size = if bytes > 0 { memory::format(bytes) } else { "0 MB".into() };
+            let title = if title.is_empty() { url } else { title };
+            rows.push((bytes, Item {
+                lead: String::new(),
+                title,
+                trail: format!("{size}, {state}, {}", SPACES[space].0),
+                pick: Some(Pick::Tab(tab.id)),
+            }));
+        };
+        for tab in iv.tabs.borrow().iter() {
+            add(tab, iv.space.get());
+        }
+        for (space, away) in iv.away.borrow().iter().enumerate() {
+            for tab in &away.tabs {
+                add(tab, space);
+            }
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        let freeable: u64 = rows.iter().filter(|(_, i)| !i.trail.contains("on screen")).map(|(b, _)| b).sum();
+        let mut items = vec![Item {
+            lead: String::new(),
+            title: "Put every background tab to sleep".into(),
+            trail: format!("frees about {}", memory::format(freeable)),
+            pick: Some(Pick::SleepAll),
+        }];
+        items.extend(rows.into_iter().map(|(_, i)| i));
+        items
+    }
+
     // ---------- terminal tabs ----------
 
     /// Ctrl+` or /t: a terminal tab in your home folder (in the Dev space: ~/projects,
@@ -1489,6 +1760,18 @@ impl Browser {
 
     // ---------- spaces ----------
 
+    /// Loads `url` in `view` and records it as its tab's address right away, so a tab
+    /// that goes to sleep (or into another space) before its page finishes loading
+    /// still knows where it was going.
+    fn load_new(&self, view: &WKWebView, url: &str) {
+        load(view, url);
+        for tab in self.ivars().tabs.borrow().iter() {
+            if tab.view.borrow().as_deref().is_some_and(|v| std::ptr::eq(v, view)) && tab.term.borrow().is_none() {
+                *tab.url.borrow_mut() = url.to_string();
+            }
+        }
+    }
+
     /// The configuration for a new normal tab in the space in front.
     fn config(&self) -> Retained<WKWebViewConfiguration> {
         let iv = self.ivars();
@@ -1524,6 +1807,7 @@ impl Browser {
         iv.lock_screen.setHidden(true);
         for tab in iv.tabs.borrow().iter() {
             if let Some(view) = tab.view.take() {
+                remember(tab, &view);
                 view.removeFromSuperview(); // the last reference: the page closes
             }
             if tab.private {
@@ -2251,12 +2535,18 @@ impl Browser {
             Mode::SavePassword => (String::new(), "Save this password in your Keychain?", "key"),
             Mode::SplitPick => (String::new(), "Open here: pick a tab or type an address", "rectangle.split.2x1"),
             Mode::Spaces => (String::new(), "Go to space", "square.stack.3d.up"),
+            Mode::Memory => (String::new(), "", "memorychip"),
+        };
+        let placeholder = if mode == Mode::Memory {
+            format!("Gen Z uses {}. ⌘Return sleeps, ⌘⌫ closes", memory::format(self.total_memory()))
+        } else {
+            placeholder.to_string()
         };
         if matches!(mode, Mode::NewTab | Mode::NewPrivate) {
             self.show_home(); // a new tab starts from the home page
         }
         iv.field.setStringValue(&NSString::from_str(&text));
-        iv.field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+        iv.field.setPlaceholderString(Some(&NSString::from_str(&placeholder)));
         iv.field.setTextColor(Some(&primary()));
         iv.icon.setImage(symbol_image(symbol).as_deref());
         iv.items.borrow_mut().clear();
@@ -2323,6 +2613,7 @@ impl Browser {
         let (items, empty) = match mode {
             Mode::Switch => (self.tab_list(&query), "No tabs in this space"),
             Mode::Spaces => (self.space_list(&query), "No space has that name"),
+            Mode::Memory => (self.memory_list(&query), "No tabs match"),
             Mode::Palette => (self.action_list(&query), "No action matches"),
             Mode::Bookmarks => {
                 let list = iv.bookmarks.borrow().list.clone();
@@ -2652,9 +2943,22 @@ impl Browser {
                     }
                 }
             }
+            Some(Pick::Tab(id)) if mode == Mode::Memory && cmd => {
+                self.sleep_tab(id);
+                self.refresh_list(false);
+            }
             Some(Pick::Tab(id)) => {
                 iv.bar.setHidden(true);
-                self.show(id);
+                self.go_to_tab(id);
+            }
+            Some(Pick::SleepAll) => {
+                self.hide_bar();
+                let n = self.sleep_background();
+                self.toast(&match n {
+                    0 => "No background tabs are awake".to_string(),
+                    1 => "1 tab is asleep now".to_string(),
+                    n => format!("{n} tabs are asleep now"),
+                });
             }
             Some(Pick::Space(i)) => self.switch_space(i),
             Some(Pick::Action(i)) => {
@@ -2707,7 +3011,7 @@ impl Browser {
             (Mode::NewPrivate, _) => self.add_tab(&make_config(self.mtm(), true), true),
             _ => self.add_tab(&self.config(), false),
         };
-        load(&view, url);
+        self.load_new(&view, url);
         iv.window.makeFirstResponder(Some(&view));
     }
 
@@ -2875,6 +3179,40 @@ fn make_config(mtm: objc2::MainThreadMarker, private: bool) -> Retained<WKWebVie
         }
         config
     }
+}
+
+/// The process ID of the WebKit process drawing `view`, read through WebKit's private
+/// `_webProcessIdentifier` (Safari's own tools use it). None if a future macOS drops it.
+fn web_process(view: &WKWebView) -> Option<i32> {
+    let selector = sel!(_webProcessIdentifier);
+    // unsafe: respondsToSelector: exists on every object; we only send the private
+    // message when WebKit has it. It returns a plain C int.
+    unsafe {
+        let available: bool = msg_send![view, respondsToSelector: selector];
+        let pid: i32 = if available { msg_send![view, _webProcessIdentifier] } else { 0 };
+        (pid > 0).then_some(pid)
+    }
+}
+
+/// Before a tab's page closes: keep its current address and title, which may be newer
+/// than the last finished load (or the only ones, for a page still loading).
+fn remember(tab: &Tab, view: &WKWebView) {
+    if tab.term.borrow().is_some() || terminal::folder_of(&tab.url.borrow()).is_some() {
+        return;
+    }
+    let url = url_of(view);
+    if !url.is_empty() {
+        *tab.url.borrow_mut() = url;
+        let title = title_of(view);
+        if !title.is_empty() {
+            *tab.title.borrow_mut() = title;
+        }
+    }
+}
+
+/// Whether tab `id` is on screen (in the space in front).
+fn visible_now(browser: &Browser, id: TabId) -> bool {
+    browser.visible_ids().contains(&id) && !browser.home_on_screen()
 }
 
 /// The terminal page with xterm.js put inside it, so it loads nothing from the network.

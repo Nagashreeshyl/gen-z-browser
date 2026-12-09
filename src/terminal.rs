@@ -47,6 +47,8 @@ pub struct Terminal {
     pub past: Vec<u8>,
     /// "Shell ended" has been printed.
     told_end: bool,
+    /// The shell's process ID, to measure its memory and see whether it's busy.
+    pub pid: Option<u32>,
 }
 
 impl Terminal {
@@ -67,6 +69,7 @@ impl Terminal {
             command.env("LANG", "en_US.UTF-8"); // apps started from Finder have no LANG
         }
         let child = pty.slave.spawn_command(command).map_err(|e| format!("Couldn't start the shell: {e}"))?;
+        let pid = child.process_id();
         drop(pty.slave); // the shell holds its end; ours would keep the pty open after it exits
         let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
@@ -110,6 +113,7 @@ impl Terminal {
             ended,
             past: Vec::new(),
             told_end: false,
+            pid,
         })
     }
 
@@ -137,6 +141,13 @@ impl Terminal {
         if cols > 0 && rows > 0 {
             let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         }
+    }
+
+    /// True when the shell is waiting at its prompt with no program running in it
+    /// (the terminal's foreground process is the shell itself), so closing it loses nothing.
+    pub fn at_prompt(&self) -> bool {
+        let front = self.master.process_group_leader();
+        self.ended() || (front.is_some() && front.map(|p| p as u32) == self.pid)
     }
 
     pub fn ended(&self) -> bool {

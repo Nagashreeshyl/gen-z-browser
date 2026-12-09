@@ -16,6 +16,7 @@ mod import;
 mod passwords;
 mod input;
 mod keys;
+mod memory;
 mod store;
 mod tabs;
 mod terminal;

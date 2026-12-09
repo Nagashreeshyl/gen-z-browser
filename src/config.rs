@@ -20,6 +20,13 @@ pub struct Config {
     pub keys: BTreeMap<String, String>,
     /// Block ads and trackers (see blocklist.txt). On unless set to false.
     pub adblock: bool,
+    /// Minutes a background tab waits before it's put to sleep (5 to 60).
+    pub idle_minutes: u64,
+    /// Warn when a background tab passes `memory_alert_mb`.
+    pub memory_alert: bool,
+    pub memory_alert_mb: u64,
+    /// Sites never put to sleep, e.g. ["mail.google.com", "localhost"]. Subdomains match.
+    pub never_suspend: Vec<String>,
 }
 
 /// Built-in slash commands. `{q}` is replaced by the URL-encoded text after the name.
@@ -56,6 +63,10 @@ impl Default for Config {
             default_zoom: 1.0,
             keys: BTreeMap::new(),
             adblock: true,
+            idle_minutes: 10,
+            memory_alert: true,
+            memory_alert_mb: 500,
+            never_suspend: vec!["localhost".into()],
         }
     }
 }
