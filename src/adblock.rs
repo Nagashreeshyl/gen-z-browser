@@ -1,0 +1,126 @@
+//! Ad and tracker blocking with WebKit's built-in content blocker
+//! (WKContentRuleListStore, the same engine Safari's content blockers use).
+//!
+//! We hand WebKit a list of rules in JSON. It compiles them once into a fast native
+//! matcher and saves that on disk, so later launches only look it up. Blocking then
+//! happens inside WebKit's network code: no Rust code runs per request, and blocked
+//! ads never download, which saves memory and data instead of costing it.
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2_foundation::{NSError, NSString};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKUserContentController};
+use std::cell::RefCell;
+
+const LIST: &str = include_str!("blocklist.txt");
+
+thread_local! {
+    /// The compiled rules, once WebKit has them ready.
+    static RULES: RefCell<Option<Retained<WKContentRuleList>>> = const { RefCell::new(None) };
+}
+
+/// The domains in blocklist.txt (comments and blank lines skipped).
+fn domains(list: &str) -> Vec<&str> {
+    list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+}
+
+/// WebKit's rule JSON: block any third-party load from each domain or its subdomains.
+pub fn rules_json(list: &str) -> String {
+    let rules: Vec<serde_json::Value> = domains(list)
+        .into_iter()
+        .map(|d| {
+            // url-filter is a regular expression: dots are escaped so they match only dots.
+            let filter = format!("^https?://([^/]+\\.)?{}[:/]", d.replace('.', "\\."));
+            serde_json::json!({
+                "trigger": { "url-filter": filter, "load-type": ["third-party"] },
+                "action": { "type": "block" }
+            })
+        })
+        .collect();
+    serde_json::Value::Array(rules).to_string()
+}
+
+/// The identifier changes with the list, so an edited list gets recompiled.
+fn identifier() -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    LIST.hash(&mut h);
+    format!("genz-ads-{:x}", h.finish())
+}
+
+/// Adds the rules to a web view setup if they're ready and blocking is on.
+pub fn apply(controller: &WKUserContentController) {
+    if crate::config::load().adblock {
+        // unsafe: adds a valid compiled rule list.
+        RULES.with_borrow(|r| r.iter().for_each(|rules| unsafe { controller.addContentRuleList(rules) }));
+    }
+}
+
+/// Turns blocking on or off for a web view setup (pages reload to see the change).
+pub fn set(controller: &WKUserContentController, on: bool) {
+    // unsafe: plain call; ours is the only rule list we add.
+    unsafe { controller.removeAllContentRuleLists() };
+    if on {
+        RULES.with_borrow(|r| r.iter().for_each(|rules| unsafe { controller.addContentRuleList(rules) }));
+    }
+}
+
+/// Loads the compiled rules (compiling them on first launch), then adds them to the
+/// normal tabs' setup. Runs in the background; pages that load before it's ready
+/// simply aren't filtered.
+pub fn start(shared: Retained<WKUserContentController>) {
+    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    // unsafe: the default store is a plain WebKit singleton.
+    let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(mtm) }) else { return };
+    let id = NSString::from_str(&identifier());
+    let ready = move |list: *mut WKContentRuleList| {
+        // unsafe: WebKit hands us a valid object or null; retain keeps it alive.
+        let Some(list) = (unsafe { Retained::retain(list) }) else { return };
+        RULES.set(Some(list));
+        apply(&shared);
+    };
+    let store2 = store.clone();
+    let id2 = id.clone();
+    let looked_up = RcBlock::new(move |found: *mut WKContentRuleList, _err: *mut NSError| {
+        if !found.is_null() {
+            ready(found);
+            return;
+        }
+        // Not compiled yet (first launch, or the list changed): compile and save it.
+        let ready = ready.clone();
+        let compiled = RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
+            if list.is_null() {
+                // unsafe: a valid NSError or null.
+                if let Some(e) = unsafe { err.as_ref() } {
+                    eprintln!("genz: ad blocker rules failed to compile: {}", e.localizedDescription());
+                }
+            }
+            ready(list);
+        });
+        // unsafe: valid identifier, JSON and block; WebKit keeps the block until it answers.
+        unsafe {
+            store2.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                Some(&id2),
+                Some(&NSString::from_str(&rules_json(LIST))),
+                Some(&compiled),
+            );
+        }
+    });
+    // unsafe: valid identifier and block; WebKit calls it back on the main thread.
+    unsafe { store.lookUpContentRuleListForIdentifier_completionHandler(Some(&id), Some(&looked_up)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_cover_each_domain_with_escaped_dots() {
+        let json: serde_json::Value = serde_json::from_str(&rules_json("# c\n\nads.example.com\nx.net\n")).unwrap();
+        let rules = json.as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["trigger"]["url-filter"], "^https?://([^/]+\\.)?ads\\.example\\.com[:/]");
+        assert_eq!(rules[0]["action"]["type"], "block");
+        assert!(domains(LIST).len() > 50);
+    }
+}

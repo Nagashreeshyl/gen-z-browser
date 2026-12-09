@@ -285,6 +285,8 @@ const sections = {
   privacy: ["Privacy", () => [
     el("h1", { textContent: "Privacy" }),
     el("p", { textContent: "Private tabs (⌘⇧N) never save history or cookies, and lock with Touch ID when you leave them." }),
+    row("Block ads and trackers", "Stops known ad and tracking sites from loading inside other sites. Pages load faster and use less memory.",
+      button(state.adblock ? "Turn off" : "Turn on", { do: "adblock", value: !state.adblock })),
     row("History", state.history === 1 ? "1 page remembered." : `${state.history} pages remembered.`, sure("Clear history", { do: "clearHistory" })),
     row("Cookies and website data", "Signs you out of every site and clears their saved data and cache.", sure("Clear website data", { do: "clearData" })),
     el("p", { className: "status", textContent: state.message || "" }),

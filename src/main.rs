@@ -6,6 +6,7 @@
 //! Rust can't check Apple's rules for us (right thread, right argument types, object
 //! lifetimes). Each `unsafe` block below says why that one is fine.
 
+mod adblock;
 mod browser;
 mod config;
 mod home;

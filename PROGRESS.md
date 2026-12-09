@@ -327,3 +327,26 @@ The owner asked for these, plus picks from my recommended list.
 **Memory cost**
 - `toml_edit` runs only when saving.
 - The page's web view exists only while Settings is open.
+
+## Ad blocking
+
+**Built**
+- `src/adblock.rs` and `src/blocklist.txt` block about 85 ad and tracker domains when another site loads them.
+- It uses WebKit's own content blocker (WKContentRuleListStore). WebKit compiles the list once and caches it on disk, keyed by a hash of the list.
+- Normal tabs, private tabs and our own pages all get it.
+- Turn it on or off in Settings → Privacy, or with `adblock = false` in config.toml.
+
+**Tested**
+- A unit test builds the rule JSON and checks that dots are escaped.
+- The app launches with no compile errors logged.
+
+**Not tested**
+- Seeing a specific ad blocked on a live site.
+
+**Changes from the plan**
+- EasyList through adblock-rust was dropped for now: a big dependency plus weekly downloads goes against the low-memory goal.
+- Per-site allow-listing isn't built yet.
+
+**Memory cost**
+- Zero Rust code runs per request.
+- Blocked ads never download, so this saves memory.

@@ -693,6 +693,8 @@ impl Browser {
         unsafe { this.ivars().field.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         window.setContentView(Some(&this.ivars().root));
         this.restore_session();
+        // unsafe: a plain getter; the controller is shared by every normal tab.
+        crate::adblock::start(unsafe { this.ivars().web_config.userContentController() });
         this.show_home(); // launch opens on the home page; the restored tabs wait behind it
         this
     }
@@ -1333,6 +1335,7 @@ impl Browser {
             "bookmarks": bookmarks,
             "browsers": import::detect().into_iter().map(|f| f.name).collect::<Vec<_>>(),
             "history": iv.history.borrow().list.len(),
+            "adblock": cfg.adblock,
             "message": message,
         });
         // "</" is escaped so no value (a bookmark title) can close the page's <script>.
@@ -1397,6 +1400,14 @@ impl Browser {
             "deleteBookmark" => {
                 iv.bookmarks.borrow_mut().remove(&text("url"));
                 Ok(String::new())
+            }
+            "adblock" => {
+                let on = msg["value"].as_bool().unwrap_or(true);
+                // unsafe: a plain getter.
+                let controller = unsafe { iv.web_config.userContentController() };
+                crate::adblock::set(&controller, on);
+                save(&Change::Bool("adblock", on))
+                    .map(|()| if on { "Blocking ads. Reload a page to see it." } else { "Ads allowed." }.into())
             }
             "clearHistory" => {
                 iv.history.borrow_mut().clear();
@@ -2073,6 +2084,7 @@ fn make_config(mtm: objc2::MainThreadMarker, private: bool) -> Retained<WKWebVie
         // Picture in picture is off in WebKit views by default and the switch is private
         // (Safari uses it). msg_send sends it by name; if a future macOS drops it,
         // respondsToSelector: is false and we skip it instead of crashing.
+        crate::adblock::apply(&config.userContentController());
         let prefs = config.preferences();
         let setter = sel!(_setAllowsPictureInPictureMediaPlayback:);
         let available: bool = msg_send![&*prefs, respondsToSelector: setter];

@@ -18,6 +18,8 @@ pub struct Config {
     /// Shortcut changes from the `[keys]` table: action name → keys, e.g.
     /// `bookmarks = "cmd+shift+b"`. An empty string turns a shortcut off.
     pub keys: BTreeMap<String, String>,
+    /// Block ads and trackers (see blocklist.txt). On unless set to false.
+    pub adblock: bool,
 }
 
 /// Built-in slash commands. `{q}` is replaced by the URL-encoded text after the name.
@@ -53,6 +55,7 @@ impl Default for Config {
             slash: BTreeMap::new(),
             default_zoom: 1.0,
             keys: BTreeMap::new(),
+            adblock: true,
         }
     }
 }
@@ -83,6 +86,7 @@ pub enum Change<'a> {
     /// A top-level setting, e.g. `search = "google"`.
     Text(&'a str, &'a str),
     Number(&'a str, f64),
+    Bool(&'a str, bool),
     /// A shortcut in `[keys]`: Some(keys) sets it ("" = off), None removes the line
     /// so the default comes back.
     Key(&'a str, Option<&'a str>),
@@ -95,6 +99,7 @@ pub fn edit_text(text: &str, change: &Change) -> Result<String, String> {
     match change {
         Change::Text(key, value) => doc[key] = toml_edit::value(*value),
         Change::Number(key, value) => doc[key] = toml_edit::value(*value),
+        Change::Bool(key, value) => doc[key] = toml_edit::value(*value),
         Change::Key(id, Some(keys)) => {
             // A normal [keys] section, not `keys = { … }` on one line.
             if doc.get("keys").is_none() {
