@@ -2827,7 +2827,7 @@ impl Browser {
         let placeholder = if mode == Mode::NewTab && iv.space.get() != 0 {
             format!("{} space: search, enter address, or type /", SPACES[iv.space.get()].0)
         } else if mode == Mode::Memory {
-            format!("Gen Z uses {}. ⌘Return sleeps, ⌘⌫ closes", memory::format(self.total_memory()))
+            format!("Gen Z uses {}. Return sleeps, ⌘Return opens, ⌘⌫ closes", memory::format(self.total_memory()))
         } else {
             placeholder.to_string()
         };
@@ -3262,7 +3262,9 @@ impl Browser {
                     decide.call((if allow { WKPermissionDecision::Grant } else { WKPermissionDecision::Deny },));
                 }
             }
-            Some(Pick::Tab(id)) if mode == Mode::Memory && cmd => {
+            // In the memory popup, Return puts the tab to sleep and you stay in the list;
+            // ⌘Return opens it (⌘E also opens tabs).
+            Some(Pick::Tab(id)) if mode == Mode::Memory && !cmd => {
                 self.sleep_tab(id);
                 self.refresh_list(false);
             }

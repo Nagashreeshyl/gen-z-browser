@@ -4,7 +4,7 @@ Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-b
 
 ## v1.2.0 (9 December 2026)
 
-- **Memory popup (⌘⇧M).** Every tab and terminal in every space with its memory, heaviest first. Return opens one, ⌘Return puts it to sleep, ⌘⌫ closes it, and the first row puts every background tab to sleep at once.
+- **Memory popup (⌘⇧M).** Every tab and terminal in every space with its memory, heaviest first. Return puts one to sleep, ⌘Return opens it, ⌘⌫ closes it, and the first row puts every background tab to sleep at once.
 - **Auto-sleep.** A background tab you haven't looked at for 10 minutes goes to sleep and gives its memory back; it reloads when you open it. Tabs playing video, tabs with unsent form text, pinned tabs and terminals running a program stay awake. Change the time in Settings → General.
 - **Heavy-tab warning.** A short message when a background tab passes 500 MB (or the limit you pick in Settings).
 - **Link hints (⌘;).** Every link and button on screen gets letters; type them to click. Shift opens a link in a new tab, and ⌘⌥; copies a link instead.

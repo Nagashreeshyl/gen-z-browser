@@ -431,7 +431,7 @@ The owner tested the installed app and asked for these. ⌘, did nothing in it o
 ## v1.2.0: memory, link hints, pinned tabs, space colours
 
 - **Memory (Milestone 5, restored from the stash):** `memory.rs` reads each WebKit process's footprint with `proc_pid_rusage` (the process ID comes from WebKit's private `_webProcessIdentifier`, behind a respondsToSelector check). A terminal's memory is its shell plus everything under it, found with one `ps` call. A 60-second NSTimer puts tabs to sleep once they've been idle for the set time (5–60 min, default 10), after `BUSY_CHECK_JS` confirms no video is playing and no form text is unsent. Pinned tabs, sites in `never_suspend` and terminals running a program stay awake. Over the limit, a toast warns once until the tab's memory doubles.
-- **⌘⇧M popup:** all spaces' tabs by memory. Return opens a tab (switching space if needed), ⌘Return puts it to sleep, ⌘⌫ closes it, and the first row sleeps all background tabs.
+- **⌘⇧M popup:** all spaces' tabs by memory. Return puts a tab to sleep, ⌘Return opens it (switching space if needed), ⌘⌫ closes it, and the first row sleeps all background tabs.
 - **Link hints (`hints.js`):** labels drawn in a closed shadow root; keydown is captured while they're up. Copy mode uses ⌘⌥; instead of the spec's ⌘⇧;, because Shift turns ; into : and the menu shortcut wouldn't match.
 - **⌘⇧C** copies the address; **⌘⇧T** reopens the last of up to 20 closed tabs (never private ones).
 - **Pinned tabs (⌘⌥P):** kept together at the front of the tab list, so ⌘1… and the switcher list them first. The session header is now "current pinned"; old files still read.
