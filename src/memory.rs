@@ -54,6 +54,20 @@ pub fn own_footprint() -> u64 {
     footprint(std::process::id() as i32).unwrap_or(0)
 }
 
+// macOS's allocator (libSystem, always linked).
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+}
+
+/// Hands memory this process freed back to macOS. The allocator keeps freed pages for
+/// reuse, and they still count against the app: loading uBlock's filter lists briefly
+/// needs a couple of hundred MB in WebKit's code here, which stayed held after it was
+/// freed. Cheap (it only walks the allocator's free lists); run once a minute.
+pub fn give_back_freed() {
+    // unsafe: a null zone means "every zone"; a goal of 0 means "as much as possible".
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
 pub fn megabytes(bytes: u64) -> u64 {
     bytes / MB
 }

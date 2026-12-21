@@ -8,7 +8,7 @@
 
 mod accounts;
 mod vault;
-mod adblock;
+mod extensions;
 mod browser;
 mod config;
 mod home;

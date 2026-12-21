@@ -2,6 +2,13 @@
 
 Every version is on the [Releases page](https://github.com/Nagashreeshyl/gen-z-browser/releases), each with its own `Gen-Z.dmg`.
 
+## v1.4.0 (21 December 2026)
+
+- **uBlock Origin Lite is built in.** It replaces Gen Z's own ad blocker and YouTube ad skipper. YouTube videos start with no ad and no "Skipping ad" cover, sponsored cards are hidden, and sites get uBlock's full filter lists. It updates itself from uBlock's GitHub once a week.
+- **Extensions.** ⌘K → Extensions lists them: Return opens one's settings (uBlock's dashboard), and "Add extension…" adds a Safari web extension (.zip). Needs macOS 15.4 or later; older Macs run Gen Z without extensions.
+- Settings → Privacy → Block ads turns uBlock Origin Lite on or off.
+- Gen Z now hands memory it has freed back to macOS once a minute.
+
 ## v1.3.1 (9 December 2026)
 
 - **Import passwords** from Safari or Apple's Passwords app (File → Export All Passwords, or Safari's File → Export → Browsing Data with Passwords ticked) and from Google Password Manager (passwords.google.com → Settings → Export passwords). Settings → Passwords → Import passwords. Delete the exported file afterwards: it isn't encrypted.

@@ -77,7 +77,7 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 - **Your home is a video.** Copy a YouTube link, a video file or a wallpaper page, then press ⌘V on the home page.
 - **Search as you type** with Google suggestions, plus your own tabs, bookmarks and history. Slash commands search sites directly: `/yt lofi`, `/gh rust`, `/ch question`.
 - **Passwords, encrypted.** Sign in once and Gen Z offers to save the password; ⌘⇧L fills it next time, even on two-step sign-ins. Bring yours over from Safari or Google in Settings → Passwords. Add the emails you sign up with, and one key fills a whole sign-up form.
-- **Fewer ads.** Known ad and tracker sites are blocked, YouTube video ads are skipped, and sponsored boxes are hidden.
+- **uBlock Origin Lite built in.** Ads and trackers blocked on every site, YouTube included, with uBlock's own lists, updated weekly. ⌘K → Extensions opens its settings or adds another Safari web extension (macOS 15.4+).
 - **Private tabs** keep no history or cookies, and lock behind Touch ID when you switch away.
 - **Bring your bookmarks** from Chrome, Brave, Edge, Arc, Vivaldi, Firefox, Safari (its exported .zip) or any exported file.
 - **Tabs that sleep.** A tab you haven't looked at for 10 minutes gives its memory back and wakes when you open it. ⌘⇧M shows what every tab and terminal is using.
@@ -119,4 +119,4 @@ cargo run --release
 
 ## License
 
-[MIT](LICENSE) © 2026 Naga Shreeshyl K S. Terminal tabs use [xterm.js](https://xtermjs.org) (MIT). The video in the screenshots is *Big Buck Bunny* © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+[MIT](LICENSE) © 2026 Naga Shreeshyl K S. Terminal tabs use [xterm.js](https://xtermjs.org) (MIT). The app ships [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) by Raymond Hill and contributors, unchanged, as a separate program under the [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html); its source is at that link. The video in the screenshots is *Big Buck Bunny* © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

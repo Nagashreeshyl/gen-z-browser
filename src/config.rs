@@ -18,7 +18,7 @@ pub struct Config {
     /// Shortcut changes from the `[keys]` table: action name → keys, e.g.
     /// `bookmarks = "cmd+shift+b"`. An empty string turns a shortcut off.
     pub keys: BTreeMap<String, String>,
-    /// Block ads and trackers (see blocklist.txt). On unless set to false.
+    /// Block ads and trackers with the built-in uBlock Origin Lite. On unless set to false.
     pub adblock: bool,
     /// Minutes a background tab waits before it's put to sleep (5 to 60).
     pub idle_minutes: u64,

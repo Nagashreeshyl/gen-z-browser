@@ -46,6 +46,26 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
+# uBlock Origin Lite, the built-in ad blocker: its official Safari build from GitHub,
+# pinned to one release and checked against that file's SHA-256, so a build always ships
+# exactly this file. It's GPL-3.0 and ships unchanged as a separate program next to
+# Gen Z (MIT). Gen Z itself downloads newer releases weekly (src/extensions.rs).
+UBOL_VERSION=2026.1218.1630
+UBOL_SHA256=9d61f8c101a7f51cdaf2935d579fa047b9467f030924703d5f561a75406fb5dd
+UBOL_ZIP="$DIST/cache/ubol-$UBOL_VERSION.zip"
+if [ ! -f "$UBOL_ZIP" ]; then
+  echo "Downloading uBlock Origin Lite $UBOL_VERSION…"
+  mkdir -p "$DIST/cache"
+  curl -fsSL -o "$UBOL_ZIP.part" \
+    "https://github.com/uBlockOrigin/uBOL-home/releases/download/$UBOL_VERSION/uBOLite_$UBOL_VERSION.safari.zip"
+  mv "$UBOL_ZIP.part" "$UBOL_ZIP"
+fi
+if [ "$(shasum -a 256 "$UBOL_ZIP" | cut -d' ' -f1)" != "$UBOL_SHA256" ]; then
+  echo "uBlock Origin Lite download doesn't match its checksum; delete $UBOL_ZIP and retry" >&2
+  exit 1
+fi
+cp "$UBOL_ZIP" "$APP/Contents/Resources/"
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

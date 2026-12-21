@@ -85,6 +85,8 @@ enum Mode {
     Spaces,
     /// ⌘⇧M: every tab and terminal in every space, by memory.
     Memory,
+    /// Loaded extensions, and a row to add one.
+    Extensions,
 }
 
 /// What choosing a list row does.
@@ -112,6 +114,10 @@ enum Pick {
     NewSpace(String),
     /// The memory popup's first row: put every background tab to sleep.
     SleepAll,
+    /// Open an extension's settings page (an index into `extensions::list()`).
+    Extension(usize),
+    /// The extensions list's "Add extension" row.
+    AddExtension,
 }
 
 /// One row of the bar's list: a short lead (tab number), a title, a right-hand note.
@@ -550,6 +556,11 @@ define_class!(
         #[unsafe(method(spaceDev:))]
         fn space_dev_action(&self, _sender: Option<&AnyObject>) {
             self.switch_space(2);
+        }
+
+        #[unsafe(method(showExtensions:))]
+        fn show_extensions_action(&self, _sender: Option<&AnyObject>) {
+            self.open_bar(Mode::Extensions);
         }
 
         #[unsafe(method(showSpaces:))]
@@ -1102,8 +1113,8 @@ impl Browser {
         let tick = RcBlock::new(move |_timer: NonNull<objc2_foundation::NSTimer>| target.memory_tick());
         // unsafe: the run loop keeps the timer (and the block) alive for the app's life.
         let _ = unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(60.0, true, &tick) };
-        // unsafe: a plain getter; the controller is shared by every normal tab.
-        crate::adblock::start(unsafe { this.ivars().web_config.userContentController() });
+        // Extensions (uBlock Origin Lite and any you added) load in the background.
+        crate::extensions::start(mtm, crate::config::load().adblock);
         this.show_home(); // launch opens on the home page; the restored tabs wait behind it
         this
     }
@@ -1266,6 +1277,7 @@ impl Browser {
             view.setUIDelegate(Some(ProtocolObject::from_ref(self)));
             view.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
         }
+        crate::extensions::tab_opened(&view);
         view
     }
 
@@ -1352,9 +1364,15 @@ impl Browser {
                     *tab.view.borrow_mut() = Some(view.clone());
                     return view;
                 }
-                let config = if tab.private { make_config(self.mtm(), true) } else { self.config() };
+                let url = tab.url.borrow().clone();
+                let config = if tab.private {
+                    make_config(self.mtm(), true)
+                } else {
+                    // An extension's settings page needs that extension's own setup.
+                    crate::extensions::page_config(&url).unwrap_or_else(|| self.config())
+                };
                 let view = self.make_web_view(&config);
-                load(&view, &tab.url.borrow());
+                load(&view, &url);
                 *tab.view.borrow_mut() = Some(view.clone());
                 view
             });
@@ -1366,6 +1384,7 @@ impl Browser {
                 view.setFrame(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, bounds.size.height)));
             }
             if tab.id == id {
+                crate::extensions::tab_shown(&view);
                 focus = Some((view, tab.locked.get()));
             }
         }
@@ -1764,6 +1783,7 @@ impl Browser {
     /// Once a minute: background tabs idle past the limit go to sleep (unless a video
     /// is playing or a form has unsent text), and a heavy background tab gets a warning.
     fn memory_tick(&self) {
+        memory::give_back_freed();
         let iv = self.ivars();
         let visible = self.visible_ids();
         let mut sleepy = Vec::new();
@@ -2689,11 +2709,9 @@ impl Browser {
             }
             "adblock" => {
                 let on = msg["value"].as_bool().unwrap_or(true);
-                // unsafe: a plain getter.
-                let controller = unsafe { iv.web_config.userContentController() };
-                crate::adblock::set(&controller, on);
+                crate::extensions::set_ads(self.mtm(), on);
                 save(&Change::Bool("adblock", on))
-                    .map(|()| if on { "Blocking ads. Reload a page to see it." } else { "Ads allowed." }.into())
+                    .map(|()| if on { "uBlock Origin Lite is on. Reload a page to see it." } else { "uBlock Origin Lite is off. Ads allowed." }.into())
             }
             "addAccount" => {
                 accounts::add(&text("email"), &text("password")).map(|()| "Account saved. ⌘⇧L on a sign-in page uses it.".into())
@@ -2957,6 +2975,7 @@ impl Browser {
             Mode::SplitPick => (String::new(), "Open here: pick a tab or type an address", "rectangle.split.2x1"),
             Mode::Spaces => (String::new(), "Go to a space, or type a new name to create one", "square.stack.3d.up"),
             Mode::Memory => (String::new(), "", "memorychip"),
+            Mode::Extensions => (String::new(), "Extensions", "puzzlepiece.extension"),
         };
         let placeholder = if mode == Mode::NewTab && iv.space.get() != 0 {
             format!("{} space: search, enter address, or type /", self.space_name())
@@ -3037,6 +3056,7 @@ impl Browser {
             Mode::Switch => (self.tab_list(&query), "No tabs in this space"),
             Mode::Spaces => (self.space_list(&query), "No space has that name"),
             Mode::Memory => (self.memory_list(&query), "No tabs match"),
+            Mode::Extensions => (extension_list(&query), "No extension matches"),
             Mode::Palette => (self.action_list(&query), "No action matches"),
             Mode::Bookmarks => {
                 let list = iv.bookmarks.borrow().list.clone();
@@ -3417,6 +3437,23 @@ impl Browser {
             }
             Some(Pick::Space(i)) => self.switch_space(i),
             Some(Pick::NewSpace(name)) => self.create_space(&name),
+            Some(Pick::Extension(i)) => {
+                self.hide_bar();
+                // An extension's pages only open in the setup WebKit made for it.
+                match crate::extensions::settings(i) {
+                    Some((config, url)) => self.load_new(&self.add_tab(&config, false), &url),
+                    None => self.toast("This extension has no settings page"),
+                }
+            }
+            Some(Pick::AddExtension) => {
+                self.hide_bar();
+                if let Some(path) = pick_file(self.mtm(), "Choose a Safari web extension (.zip)") {
+                    match crate::extensions::add(self.mtm(), &path) {
+                        Ok(name) => self.toast(&format!("Added {name}")),
+                        Err(why) => self.toast(&why),
+                    }
+                }
+            }
             Some(Pick::Action(i)) => {
                 self.hide_bar();
                 self.run_action(i);
@@ -3606,6 +3643,24 @@ fn pick_file_in(mtm: objc2::MainThreadMarker, message: &str, start: Option<&std:
     (panel.runModal() == 1).then(|| panel.URL()?.path().map(|p| PathBuf::from(p.to_string())))?
 }
 
+/// The extensions list: each loaded extension, then "Add extension".
+fn extension_list(query: &str) -> Vec<Item> {
+    let query = query.trim().to_lowercase();
+    let mut list: Vec<Item> = crate::extensions::list()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (name, _))| name.to_lowercase().contains(&query))
+        .map(|(i, (name, has_settings))| Item {
+            lead: String::new(),
+            title: name,
+            trail: if has_settings { "Settings".into() } else { "On".into() },
+            pick: Some(Pick::Extension(i)),
+        })
+        .collect();
+    list.push(Item { lead: String::new(), title: "Add extension…".into(), trail: ".zip".into(), pick: Some(Pick::AddExtension) });
+    list
+}
+
 /// Bookmarks or history entries matching `query`, as list rows.
 fn entry_list(list: &[Entry], query: &str, max: usize) -> Vec<Item> {
     let pairs: Vec<(String, String)> = list.iter().map(|e| (e.title.clone(), e.url.clone())).collect();
@@ -3638,7 +3693,10 @@ fn make_config(mtm: objc2::MainThreadMarker, private: bool) -> Retained<WKWebVie
         // Picture in picture is off in WebKit views by default and the switch is private
         // (Safari uses it). msg_send sends it by name; if a future macOS drops it,
         // respondsToSelector: is false and we skip it instead of crashing.
-        crate::adblock::apply(&config.userContentController());
+        // Every tab, private ones too, shares the one extension controller.
+        if crate::extensions::supported() {
+            config.setWebExtensionController(Some(&crate::extensions::controller(mtm)));
+        }
         let prefs = config.preferences();
         let setter = sel!(_setAllowsPictureInPictureMediaPlayback:);
         let available: bool = msg_send![&*prefs, respondsToSelector: setter];
