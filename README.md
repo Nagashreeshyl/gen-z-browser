@@ -17,7 +17,7 @@
 
 [![Download Gen Z for macOS](https://img.shields.io/badge/Download-Gen%20Z%20for%20macOS-black?style=for-the-badge&logo=apple)](https://github.com/Nagashreeshyl/gen-z-browser/releases/latest/download/Gen-Z.dmg)
 
-<sub>Version 1.3.1 · Universal (Apple silicon and Intel) · About 2 MB</sub>
+<sub>Version 1.4.0 · Universal (Apple silicon and Intel) · About 12 MB</sub>
 
 </div>
 
@@ -90,7 +90,8 @@ Press ⌥→ and the page moves to one half. The other half lists your open tabs
 
 | Version | Released | Download |
 | --- | --- | --- |
-| **1.3.1** | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.1/Gen-Z.dmg) |
+| **1.4.0** | 21 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.4.0/Gen-Z.dmg) |
+| 1.3.1 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.1/Gen-Z.dmg) |
 | 1.3.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.3.0/Gen-Z.dmg) |
 | 1.2.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.2.0/Gen-Z.dmg) |
 | 1.1.0 | 9 December 2026 | [Gen-Z.dmg](https://github.com/Nagashreeshyl/gen-z-browser/releases/download/v1.1.0/Gen-Z.dmg) |
